@@ -1,0 +1,36 @@
+name: Lint
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  black:
+    name: Black formatting check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install black
+        run: pip install black
+      - name: Run black --check
+        run: black --check quantax_extension/ tests/ examples/
+
+  pyright:
+    name: Pyright type check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -e .[test] pyright
+      # The package only, as in quantax. The tests pass NumPy arrays where the
+      # API annotates jax.Array.
+      - name: Run pyright
+        run: pyright quantax_extension

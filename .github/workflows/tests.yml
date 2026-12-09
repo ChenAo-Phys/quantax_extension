@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    env:
+      JAX_PLATFORMS: cpu
+      # 4 emulated devices, as in AGENTS.md. The suite is dominated by XLA
+      # compilation, so the xdist workers run single-threaded XLA with cheap LLVM
+      # passes instead of oversubscribing the cores.
+      XLA_FLAGS: "--xla_force_host_platform_device_count=4 --xla_cpu_multi_thread_eigen=false --xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: |
+          pip install -e .[test]
+          pip install pytest-xdist
+      - name: Run tests
+        run: pytest tests/ -q -n auto

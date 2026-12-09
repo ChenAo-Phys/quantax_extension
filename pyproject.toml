@@ -1,0 +1,53 @@
+[build-system]
+# setuptools >= 77 for the PEP 639 license expression below
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantax-extension"
+version = "0.1.0"
+description = "Extensions of quantax: variational auxiliary-field quantum Monte Carlo (VAFQMC) on GPUs with JAX"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ao Chen", email = "aochen@caltech.edu" }]
+keywords = ["jax", "quantum monte carlo", "auxiliary field", "hubbard model", "variational monte carlo"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Operating System :: POSIX :: Linux",
+]
+dependencies = [
+    "numpy>=2.0.0",
+    "jax>=0.8.0",
+    "equinox>=0.11.4",
+    "quantax>=0.4.0,<0.5",
+    "fermix>=0.2.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest", "scipy>=1.14.0"]
+dev = ["pytest", "scipy>=1.14.0", "black", "pyright"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["quantax_extension*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The tests run on CPU, where fermix falls back to its generic jax.numpy path
+# and warns about it on every call; the warning carries no information there.
+filterwarnings = ["ignore::fermix.FermixFallbackWarning"]
+
+[tool.black]
+target-version = ["py311", "py312", "py313"]
+
+[tool.pyright]
+include = ["quantax_extension", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"

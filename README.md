@@ -1,0 +1,82 @@
+<h1 align='center'>quantax-extension</h1>
+
+<p align="center">
+  <strong>Extensions built on <a href="https://github.com/ChenAo-Phys/quantax">quantax</a></strong>
+</p>
+
+quantax-extension adds methods to the quantax framework. It reuses quantax lattices, operators and solvers. It currently contains one package:
+
+- **`vafqmc`**: Sandro Sorella's variational auxiliary-field quantum Monte Carlo ([Phys. Rev. B 107, 115133 (2023)](https://arxiv.org/abs/2101.07045)) for Hubbard models, written in JAX to run fast on GPUs.
+
+## Installation
+
+The package is not on PyPI yet. Install it from a clone:
+
+```bash
+git clone https://github.com/ChenAo-Phys/quantax_extension.git
+cd quantax_extension
+pip install -e .            # or pip install -e ".[test]" to run the tests
+```
+
+For GPUs, install the CUDA build of JAX that matches your driver, e.g. `pip install -U "jax[cuda13]"`.
+
+Requirements: Python 3.11-3.13, `jax>=0.8`, `equinox`, `quantax 0.4.x` and `fermix>=0.2.0` (for `slogdet(..., return_inv=True)`).
+
+## VAFQMC
+
+The ansatz applies a projector to a mean-field reference state. The projector alternates one-body propagators with Hubbard-Stratonovich decoupled interaction factors. A Gutzwiller factor can be added. Everything is differentiable: the mean-field parameters of the reference state and of the projector, the Trotter steps and the Gutzwiller couplings are optimized together. Use stochastic reconfiguration (SR) or Adam for this.
+
+- **Gaussian-state backends**:
+  - `det`: Slater determinants, one block per spin when `(Nup, Ndown)` is conserved.
+  - `bcs`: Nambu determinants, for singlet pairing.
+  - `hfb`: general Hartree-Fock-Bogoliubov states, with the sign from Pfaffians. Use it when `S_z` is not conserved.
+
+  By default the cheapest compatible backend is chosen.
+- **Mean-field parametrizations**: chemical potentials, spin fields (collinear or not), hoppings and singlet pairings, each with its own site grouping. There are also ready-made sets: the stripe set (Eq. 19 of the paper) and the uniform set (Eq. 21).
+- **Measurements**: local estimators of any quantax operator by Wick contractions (`AFState.local_operator`), not only the energy.
+- **Performance**: batched determinants and Pfaffians from [fermix](https://github.com/ChenAo-Phys/fermix). The sampler delays the low-rank updates of the field flips over blocks of sites, so that most of the work is matrix products. Chains are sharded over all visible devices.
+
+### Quick start
+
+```python
+import jax.numpy as jnp
+import quantax as qtx
+
+qtx.set_default_dtype(jnp.float64)  # VAFQMC runs in double precision
+from quantax_extension import vafqmc as vaq
+
+# 4x4 Hubbard model at half filling, U = 4
+qtx.sites.Square(4, Nparticles=(8, 8), particle_type="spinful_fermion")
+H = qtx.operator.Hubbard(4.0)
+
+# reference: ground state of the kinetic term plus an antiferromagnetic field;
+# projector: the kinetic term plus a trainable chemical potential
+model = vaq.VAFQMC(
+    H, tau=1.0, reference=vaq.uniform_terms(af=0.3), projector=vaq.uniform_terms()
+)
+
+state = vaq.AFState(model)
+sampler = vaq.AFSampler(state, nsamples=256, thermal_sweeps=10)
+optimizer = vaq.SR(state)
+
+for it in range(100):
+    step = optimizer.get_step(sampler.sweep())
+    state.update(0.02 * step)
+    print(it, optimizer.energy / 16, "+-", optimizer.energy_error / 16)
+```
+
+A field configuration has shape `(2, nlayers, Nsites)`. It holds the ket fields first, then the bra fields. The layers are in the order they act on the reference state.
+
+JAX reserves most of the GPU memory by default. On a shared GPU, limit it before you import JAX, e.g. `XLA_PYTHON_CLIENT_MEM_FRACTION=0.3`.
+
+### Examples
+
+- [`examples/vafqmc_hubbard_16x16.py`](examples/vafqmc_hubbard_16x16.py): the 16x16 stripe benchmark of [varbench](https://github.com/varbench/varbench) at 1/8 hole doping and U = 8, with or without a Gutzwiller factor. The settings are constants at the top of the script.
+
+### Reference
+
+S. Sorella, *Systematically improvable mean-field variational ansatz for strongly correlated systems: Application to the Hubbard model*, Phys. Rev. B **107**, 115133 (2023), [arXiv:2101.07045](https://arxiv.org/abs/2101.07045).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

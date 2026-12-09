@@ -1,0 +1,180 @@
+import numpy as np
+import pytest
+import jax.numpy as jnp
+import quantax as qtx
+from quantax.operator import create_u, create_d, annihilate_u, annihilate_d
+from quantax.operator import number_u, number_d
+from quantax_extension import vafqmc as vaq
+from _cases import build, exact
+from _fock import FockRef, all_fields
+
+CASES = ["det", "det_doped", "det_mixing", "bcs", "hfb"]
+NEGATIVE = {"det_doped", "bcs", "hfb"}
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_weight_and_energy_match_fock_space(case):
+    model = build(case)
+    state = vaq.AFState(model)
+    _, x, W, e = exact(model)
+    assert np.allclose(W.imag, 0, atol=1e-12)
+    W, e = W.real, e.real
+    sign, logabs, eloc = (np.asarray(v) for v in state.measure(x))
+
+    # weights agree up to one constant factor, signs agree exactly
+    offset = logabs - np.log(np.abs(W))
+    assert np.std(offset) < 1e-8
+    if model.backend.name == "det":
+        assert abs(np.mean(offset)) < 1e-10
+    assert np.array_equal(sign, np.sign(W))
+    assert (np.mean(W < 0) > 0.01) == (case in NEGATIVE)
+
+    # local energies, compared through W e which stays regular where W -> 0
+    # (the worst configurations sit next to zeros of W, with cond(O) ~ 1e9)
+    scale = np.abs(W) / np.abs(W).max()
+    assert np.max(np.abs(eloc - e) * scale) < 1e-7
+
+    # full enumeration reproduces the energy of the ansatz
+    E = np.sum(W * e) / np.sum(W)
+    w = np.exp(logabs - logabs.max())
+    assert np.isclose(np.sum(w * sign * eloc) / np.sum(w * sign), E, atol=1e-9)
+
+
+def test_auxiliary_fields_reproduce_interaction():
+    """The sum over the fields of an interaction layer is 2^N exp(-h V)."""
+    model = build("det")
+    T = model.hubbard
+    fock = FockRef(T.K, T.U, T.const)
+    h = 0.37
+    lam = np.arccosh(np.exp(h * T.U / 2))
+    total = sum(fock.hs_factor(lam, s[0]) for s in all_fields(1, fock.N))
+    V = sum(
+        T.U[i] * np.diag(fock.n[i] @ fock.n[i + fock.N]).real for i in range(fock.N)
+    )
+    assert np.allclose(total, 2**fock.N * np.exp(-h * V))
+
+
+def test_zero_parameters_is_trotterised_projection():
+    """Without mean-field parameters the ansatz is the symmetric Trotter
+    decomposition of exp(-tau H / 2) applied to the reference state."""
+    import scipy.linalg as sla
+    from _cases import reference_vector
+
+    qtx.sites.Chain(3, boundary=0, particle_type="spinful_fermion", Nparticles=(2, 1))
+    tau = 0.4
+    energy = lambda v: (v.conj() @ fock.H @ v).real / (v.conj() @ v).real
+    errors = []
+    for nslices in (2, 4):
+        model = vaq.VAFQMC(
+            qtx.operator.Hubbard(4.0), tau, nslices=nslices, trotter="fixed"
+        )
+        T = model.hubbard
+        fock = FockRef(T.K, T.U, T.const)
+        psi = reference_vector(model, fock)
+        kets, _ = fock.kets(model, psi)  # the ansatz is the sum over the fields
+        exact_state = sla.expm(-tau / 2 * fock.H) @ psi
+        errors.append(abs(energy(kets.sum(0)) - energy(exact_state)))
+        assert energy(exact_state) < energy(psi) - 1e-2
+    # second-order Trotter error: 4 times smaller with half the step
+    assert errors[0] < 1e-2 and errors[1] < 0.35 * errors[0]
+
+
+@pytest.mark.parametrize("case", ["det_mixing", "bcs", "hfb"])
+def test_wick_observables(case):
+    model = build(case)
+    state = vaq.AFState(model)
+    fock, x, W, e = exact(model)
+    N = fock.N
+    ops = {
+        "density": number_u(0) + number_d(1),
+        "spin flip": create_u(0) @ annihilate_d(1) + create_d(2) @ annihilate_u(0),
+        "pair": create_u(0) @ create_d(1) + annihilate_d(1) @ annihilate_u(0),
+        "nn": (number_u(0) + number_d(0)) @ (number_u(2) + number_d(2)),
+        "szsz": (number_u(0) - number_d(0)) @ (number_u(1) - number_d(1)),
+    }
+    c, cd = fock.c, fock.cd
+    dense = {
+        "density": fock.n[0] + fock.n[N + 1],
+        "spin flip": cd[0] @ c[N + 1] + cd[N + 2] @ c[0],
+        "pair": cd[0] @ cd[N + 1] + c[N + 1] @ c[0],
+        "nn": (fock.n[0] + fock.n[N]) @ (fock.n[2] + fock.n[N + 2]),
+        "szsz": (fock.n[0] - fock.n[N]) @ (fock.n[1] - fock.n[N + 1]),
+    }
+    from _cases import reference_vector
+
+    kets, _ = fock.kets(model, reference_vector(model, fock))
+    scale = np.abs(W) / np.abs(W).max()
+    for name, op in ops.items():
+        ref = (kets.conj() @ dense[name] @ kets.T).ravel() / W
+        got = np.asarray(state.local_operator(op, x))
+        assert np.max(np.abs(got - ref) * scale) < 1e-7, name
+
+
+def test_hfb_sign_is_consistent():
+    """Checks of the Pfaffian sign that need no exact reference: a configuration
+    with equal bra and ket fields has the weight |phi|^2 > 0, and the sign doesn't
+    depend on the reference configuration of the chart."""
+    import jax
+    import equinox as eqx
+    from quantax.operator import Hubbard
+
+    lat = qtx.sites.Square(4, particle_type="spinful_fermion")
+    mu = 2.0 * sum((number_u(i) + number_d(i) for i in range(lat.Nsites)), start=0)
+    ref = [
+        vaq.singlet_pairing(0.3, 1, "d"),
+        vaq.spin_field(0.3, axis="x", staggered=True),
+    ]
+    proj = [vaq.singlet_pairing(0.1, 1, "d"), vaq.spin_field(0.2, "site")]
+    model = vaq.VAFQMC(Hubbard(6.0) - mu, 1.2, ref, proj, nslices=2)
+    assert model.backend.name == "hfb"
+    state = vaq.AFState(model)
+
+    key = jax.random.key(0)
+    x = jax.random.randint(key, (64, *state.field_shape), 0, 2, jnp.int8) * 2 - 1
+    sign = np.asarray(state.measure(x)[0])
+    assert set(np.unique(sign)) == {-1.0, 1.0}  # both signs occur
+
+    mirror = jnp.stack([x[:, 0], x[:, 0]], axis=1)
+    assert np.all(np.asarray(state.measure(mirror)[0]) == 1)
+
+    # the bare vacuum is not a valid reference for this state, which is the reason
+    # for normalising against a Fock configuration
+    M = model.backend.nmodes
+    W0 = np.asarray(model.prepare().phi_in[0])
+    assert np.linalg.cond(W0[:M]) > 1e12
+    assert np.linalg.cond(W0[np.asarray(model.chart)][:M]) < 1e3
+
+    # another valid chart, from the pivoting on randomly reweighted rows
+    weights = np.random.default_rng(0).uniform(0.2, 5.0, size=(2 * M, 1))
+    alt = model.backend.choose_chart(W0 * weights)
+    assert not np.array_equal(alt, np.asarray(model.chart))
+    assert np.linalg.cond(W0[alt][:M]) < 1e6
+    other = eqx.tree_at(lambda m: m.chart, model, jnp.asarray(alt))
+    # measure through the model: the state would refresh the chart
+    from quantax_extension.vafqmc.model import measure
+
+    sign_alt = measure(other.backend, other.energy_terms, other.prepare(), x)[0]
+    assert np.array_equal(np.asarray(sign_alt), sign)
+
+
+def test_spin_blocks_match_general_determinant():
+    """The same state evaluated with one block per spin and with one matrix of
+    all spin-orbitals."""
+    from quantax.operator import Hubbard
+
+    def make(Nparticles):
+        qtx.sites.Sites._SITES = None
+        qtx.sites.Chain(
+            4, boundary=-1, particle_type="spinful_fermion", Nparticles=Nparticles
+        )
+        proj = [vaq.hopping(0.1), vaq.spin_field(0.2, staggered=True)]
+        model = vaq.VAFQMC(Hubbard(4.0), 0.8, None, proj, nslices=2, gutzwiller=0.3)
+        return vaq.AFState(model)
+
+    x = np.random.default_rng(0).choice([-1, 1], size=(32, 2, 3, 4)).astype(np.int8)
+    blocks, general = make((2, 2)), make(4)
+    assert blocks.model.backend.nblocks == 2 and general.model.backend.nblocks == 1
+    for a, b in zip(blocks.measure(x), general.measure(x)):
+        assert np.allclose(a, b, atol=1e-10)
+    for a, b in zip(blocks.jacobian(x), general.jacobian(x)):
+        assert np.allclose(a, b, atol=1e-8)
