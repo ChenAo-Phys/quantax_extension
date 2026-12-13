@@ -13,7 +13,6 @@ qtx.set_default_dtype(jnp.float64)
 from quantax_extension import vafqmc as vaq
 
 L, W, U, TAU = 16, 8, 8.0, 1.3  # TAU is the total projection time
-GUTZWILLER = False  # whether to add a Gutzwiller factor with period W along x
 NSAMPLES, NITER, LR, NAVG, NMEAS = 1024, 300, 0.01, 50, 200
 
 nel = L * L * (W - 1) // (2 * W)
@@ -22,13 +21,11 @@ qtx.set_random_seed(42)
 
 # the reference state has an antiferromagnetic field vanishing at the domain walls
 af = 0.4 * np.sin(np.pi * (np.arange(W) + 0.5) / W)
-gutz = dict(gutzwiller=0.2, gutzwiller_group=lambda xyz: xyz[1] % W)
 model = vaq.VAFQMC(
     qtx.operator.Hubbard(U),
     TAU,
     reference=vaq.stripe_terms(W, af=af),
     projector=vaq.stripe_terms(W),
-    **(gutz if GUTZWILLER else {}),
 )
 state = vaq.AFState(model, max_parallel=(None, 64))
 sampler = vaq.AFSampler(state, NSAMPLES)

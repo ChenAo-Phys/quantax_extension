@@ -103,10 +103,6 @@ class FockRef:
         for s in fields:
             v = psi_mf
             layer = 0
-            if model.gutzwiller is not None:
-                lam_g = np.asarray(model.gutzwiller)[model._gutz_group.value]
-                v = self.hs_factor(lam_g, s[layer]) * v
-                layer += 1
             v = A[n] @ v
             for i in range(n - 1, -1, -1):
                 v = A[i] @ (self.hs_factor(lam[i], s[layer]) * v)

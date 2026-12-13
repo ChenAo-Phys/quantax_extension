@@ -94,18 +94,10 @@ def test_sr_with_more_parameters_than_samples():
 
     qtx.sites.Chain(4, boundary=-1, particle_type="spinful_fermion", Nparticles=(2, 2))
     proj = vaq.site_field_terms(0.05, 0.1) + [vaq.hopping(0.1, group="site")]
-    model = vaq.VAFQMC(
-        Hubbard(4.0),
-        0.6,
-        None,
-        proj,
-        nslices=1,
-        gutzwiller=0.3,
-        gutzwiller_group="site",
-    )
+    model = vaq.VAFQMC(Hubbard(4.0), 0.6, None, proj, nslices=1)
     state = vaq.AFState(model)
     nsamples = 8
-    assert state.nparams == 16 > nsamples
+    assert state.nparams == 12 > nsamples
     sampler = vaq.AFSampler(state, nsamples, thermal_sweeps=10)
     optimizer = vaq.SR(state)
     samples = sampler.sweep()

@@ -19,9 +19,7 @@ def build(case: str, tau: float | None = None) -> vaq.VAFQMC:
         # closed shell with anti-periodic boundary, half filling
         qtx.sites.Chain(4, boundary=-1, Nparticles=(2, 2), **fermion)
         proj = [vaq.hopping(0.1), vaq.spin_field(0.2, staggered=True)]
-        return vaq.VAFQMC(
-            Hubbard(4.0), tau or 0.6, None, proj, nslices=1, gutzwiller=0.3
-        )
+        return vaq.VAFQMC(Hubbard(4.0), tau or 0.6, None, proj, nslices=2)
     if case == "det_doped":
         # doped, with next-nearest hopping: some weights are negative
         qtx.sites.Chain(4, boundary=0, Nparticles=(2, 1), **fermion)
@@ -52,7 +50,7 @@ def build(case: str, tau: float | None = None) -> vaq.VAFQMC:
         if case == "hfb":
             ref.append(vaq.spin_field(0.6, axis="x", staggered=True))
             proj.append(vaq.spin_field(0.5, "site", axis="x"))
-        return vaq.VAFQMC(H, tau or 1.6, ref, proj, nslices=1, gutzwiller=0.5)
+        return vaq.VAFQMC(H, tau or 1.6, ref, proj, nslices=2)
     raise ValueError(case)
 
 

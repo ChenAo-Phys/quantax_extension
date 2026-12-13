@@ -24,7 +24,7 @@ Requirements: Python 3.11-3.13, `jax>=0.8`, `equinox`, `quantax 0.4.x` and `ferm
 
 ## VAFQMC
 
-The ansatz applies a projector to a mean-field reference state. The projector alternates one-body propagators with Hubbard-Stratonovich decoupled interaction factors. A Gutzwiller factor can be added. Everything is differentiable: the mean-field parameters of the reference state and of the projector, the Trotter steps and the Gutzwiller couplings are optimized together. Use stochastic reconfiguration (SR) or Adam for this.
+The ansatz applies a projector to a mean-field reference state. The projector alternates one-body propagators with Hubbard-Stratonovich decoupled interaction factors. Everything is differentiable: the mean-field parameters of the reference state and of the projector are optimized together with the Trotter steps. Use stochastic reconfiguration (SR) or Adam for this.
 
 - **Gaussian-state backends**:
   - `det`: Slater determinants, one block per spin when `(Nup, Ndown)` is conserved.
@@ -71,7 +71,7 @@ JAX reserves most of the GPU memory by default. On a shared GPU, limit it before
 
 ### Examples
 
-- [`examples/vafqmc_hubbard_16x16.py`](examples/vafqmc_hubbard_16x16.py): the 16x16 stripe benchmark of [varbench](https://github.com/varbench/varbench) at 1/8 hole doping and U = 8, with or without a Gutzwiller factor. The settings are constants at the top of the script.
+- [`examples/vafqmc_hubbard_16x16.py`](examples/vafqmc_hubbard_16x16.py): the 16x16 stripe benchmark of [varbench](https://github.com/varbench/varbench) at 1/8 hole doping and U = 8. The settings are constants at the top of the script.
 
 ### Reference
 

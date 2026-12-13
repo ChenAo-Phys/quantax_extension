@@ -9,8 +9,8 @@ from quantax.operator import Operator
 from .backend import Backend, make_backend
 from .hamiltonian import HubbardTerms, check_lattice, parse_hubbard
 from .linalg import expm_hermitian, slogdet_inv, _mH
-from .meanfield import MFHamiltonian, MFTerm, mean_field, _site_groups
-from .utils import Frozen, Static, require_x64
+from .meanfield import MFHamiltonian, MFTerm, mean_field
+from .utils import Static, require_x64
 from .wick import WickTerms, hubbard_wick_terms, wick_expectation
 
 
@@ -37,18 +37,18 @@ class Shared(NamedTuple):
 class VAFQMC(eqx.Module):
     r"""
     The variational auxiliary-field ansatz of
-    `Sorella <https://arxiv.org/abs/2101.07045>`_ with an optional Gutzwiller factor,
+    `Sorella <https://arxiv.org/abs/2101.07045>`_,
 
     .. math::
 
         |\psi\rangle = \left[ \prod_{i=1}^n e^{-t_i H_\mathrm{MF}(\alpha)}
         e^{-h_i V} \right] e^{-t_{n+1} H_\mathrm{MF}(\alpha)} \,
-        e^{-\sum_j g_j n_{j\uparrow} n_{j\downarrow}} \, |\psi_\mathrm{MF}(\alpha_0)\rangle,
+        |\psi_\mathrm{MF}(\alpha_0)\rangle,
 
     where :math:`V` is the Hubbard interaction, :math:`\sum_i h_i = \tau / 2`, and
     :math:`|\psi_\mathrm{MF}\rangle` is the ground state of
-    :math:`H_\mathrm{MF}(\alpha_0)`. The interaction factors and the Gutzwiller
-    factor are decoupled by Ising auxiliary fields,
+    :math:`H_\mathrm{MF}(\alpha_0)`. The interaction factors are decoupled by
+    Ising auxiliary fields,
 
     .. math::
 
@@ -68,8 +68,6 @@ class VAFQMC(eqx.Module):
     projector: MFHamiltonian
     #: Parameters of the Trotter steps.
     trotter: jax.Array
-    #: Couplings :math:`\lambda` of the Gutzwiller factor, or ``None``.
-    gutzwiller: jax.Array | None
     #: Reference configuration of the sign of the HFB backend, see
     #: `~quantax_extension.vafqmc.HFBBackend.choose_chart`. An integer array, not a
     #: parameter.
@@ -80,7 +78,6 @@ class VAFQMC(eqx.Module):
     backend: Backend = eqx.field(static=True)
     _terms: HubbardTerms = eqx.field(static=True)
     _energy: Static = eqx.field(static=True)
-    _gutz_group: Frozen | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -92,8 +89,6 @@ class VAFQMC(eqx.Module):
         backend: str | None = None,
         nslices: int | None = None,
         trotter: str = "geometric",
-        gutzwiller: float | np.ndarray | None = None,
-        gutzwiller_group=None,
         dtype: DTypeLike = jnp.float64,
     ):
         r"""
@@ -101,7 +96,7 @@ class VAFQMC(eqx.Module):
             The Hubbard Hamiltonian, see `~quantax_extension.vafqmc.parse_hubbard`
             for the accepted form.
         :param tau:
-            The total projection time :math:`\tau`. The ansatz applies
+            The total projection time :math:`\tau > 0`. The ansatz applies
             :math:`\tau / 2` to the ket and to the bra.
         :param reference:
             The mean-field Hamiltonian :math:`H_\mathrm{MF}(\alpha_0)` of the
@@ -123,13 +118,6 @@ class VAFQMC(eqx.Module):
             :math:`h_i \propto \gamma^{i-1}` with one parameter, ``"free"`` for
             independent steps, or ``"fixed"`` for equal steps without parameters.
             The one-body steps are :math:`t_i = (h_i + h_{i-1}) / 2`.
-        :param gutzwiller:
-            Initial couplings :math:`\lambda` of the Gutzwiller factor, a scalar or
-            one value per group. ``None`` disables the factor.
-        :param gutzwiller_group:
-            The parameter shared by each site, see
-            `~quantax_extension.vafqmc.meanfield.chemical_potential`. By default one
-            global parameter.
         :param dtype: The data type of the parameters.
         """
         require_x64(dtype)
@@ -146,12 +134,12 @@ class VAFQMC(eqx.Module):
         self.backend = make_backend(backend, self.reference, self.projector)
 
         tau = float(tau)
-        if tau < 0:
-            raise ValueError("`tau` should be non-negative.")
+        if not tau > 0:
+            raise ValueError("`tau` should be positive.")
         if nslices is None:
             nslices = max(int((tau * terms.U.max() / 0.4 - 1) / 5), 1)
-        if tau == 0:
-            nslices = 0
+        if nslices < 1:
+            raise ValueError("`nslices` should be at least 1.")
         self.tau = tau
         self.nslices = int(nslices)
 
@@ -165,28 +153,10 @@ class VAFQMC(eqx.Module):
         else:
             self.trotter = jnp.zeros(self.nslices, dtype)
 
-        if gutzwiller is None:
-            self.gutzwiller = None
-            self._gutz_group = None
-        else:
-            labels, ngroups = _site_groups(gutzwiller_group)
-            init = np.asarray(gutzwiller, dtype=np.float64)
-            if init.ndim == 0:
-                init = np.full(ngroups, init.item())
-            if init.shape != (ngroups,):
-                raise ValueError(f"`gutzwiller` should have shape ({ngroups},).")
-            self.gutzwiller = jnp.asarray(init, dtype)
-            self._gutz_group = Frozen(labels)
-
         self._terms = terms
         self._energy = Static(hubbard_wick_terms(terms.K, terms.U))
         self.chart = None
 
-        if self.nlayers == 0:
-            raise ValueError(
-                "The ansatz has no auxiliary field: use `tau > 0` or a Gutzwiller "
-                "factor."
-            )
         gap = float(self.reference_gap())
         if not gap > 1e-8:
             raise ValueError(
@@ -205,7 +175,7 @@ class VAFQMC(eqx.Module):
     @property
     def nlayers(self) -> int:
         """Number of auxiliary-field layers per side."""
-        return self.nslices + (self.gutzwiller is not None)
+        return self.nslices
 
     @property
     def field_shape(self) -> tuple[int, int, int]:
@@ -235,8 +205,6 @@ class VAFQMC(eqx.Module):
         """
         n = self.nslices
         dtype = self.dtype
-        if n == 0:
-            return jnp.zeros(0, dtype), jnp.zeros(1, dtype)
         if self.trotter.size == 0:
             logits = jnp.zeros(n, dtype)
         elif self.trotter_mode == "geometric":
@@ -272,14 +240,8 @@ class VAFQMC(eqx.Module):
         props = tuple(expm_hermitian(Gb, t[::-1]) for Gb in G)
         U = jnp.asarray(self._terms.U, dtype)
         lam = jnp.arccosh(jnp.exp(h[::-1, None] * U[None, :] / 2))
-
-        if self.gutzwiller is None:
-            phi_in = tuple(P[0] @ phi for P, phi in zip(props, phi0))
-            return Shared(phi_in, tuple(P[1:] for P in props), lam, self.chart)
-        assert self._gutz_group is not None
-        lam_g = self.gutzwiller[self._gutz_group.value]
-        lam = jnp.concatenate([lam_g[None, :], lam], axis=0)
-        return Shared(phi0, props, lam, self.chart)
+        phi_in = tuple(P[0] @ phi for P, phi in zip(props, phi0))
+        return Shared(phi_in, tuple(P[1:] for P in props), lam, self.chart)
 
 
 # ------------------------------------------------------------- batched evaluation

@@ -168,7 +168,7 @@ def test_spin_blocks_match_general_determinant():
             4, boundary=-1, particle_type="spinful_fermion", Nparticles=Nparticles
         )
         proj = [vaq.hopping(0.1), vaq.spin_field(0.2, staggered=True)]
-        model = vaq.VAFQMC(Hubbard(4.0), 0.8, None, proj, nslices=2, gutzwiller=0.3)
+        model = vaq.VAFQMC(Hubbard(4.0), 0.8, None, proj, nslices=3)
         return vaq.AFState(model)
 
     x = np.random.default_rng(0).choice([-1, 1], size=(32, 2, 3, 4)).astype(np.int8)
