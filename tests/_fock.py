@@ -74,15 +74,15 @@ class FockRef:
         return out
 
     def sz_sector(self, twice_sz=0):
-        return np.isclose(np.diag(self.Nup - self.Ndn).real, twice_sz)
+        return np.isclose(np.real(np.diag(self.Nup - self.Ndn)), twice_sz)
 
     def hs_factor(self, lam, s):
         """prod_j exp(lam_j s_j (n_up - n_dn)) / cosh(lam_j)^(n_up + n_dn)"""
         N = self.N
         d = np.zeros(self.dim)
         for j in range(N):
-            d += lam[j] * s[j] * np.diag(self.n[j] - self.n[j + N]).real
-            d -= np.log(np.cosh(lam[j])) * np.diag(self.n[j] + self.n[j + N]).real
+            d += lam[j] * s[j] * np.real(np.diag(self.n[j] - self.n[j + N]))
+            d -= np.log(np.cosh(lam[j])) * np.real(np.diag(self.n[j] + self.n[j + N]))
         return np.exp(d)
 
     def kets(self, model, psi_mf):

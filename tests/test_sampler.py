@@ -20,7 +20,7 @@ def _codes(fields):
 def test_sampler_follows_exact_distribution(case, tau):
     state = vaq.AFState(build(case, tau))
     _, x, W, e = exact(state.model)
-    W, e = W.real, e.real
+    W, e = np.real(W), np.real(e)
     p = np.abs(W) / np.abs(W).sum()
     lookup = np.zeros(len(W), dtype=np.int64)
     lookup[_codes(x)] = np.arange(len(W))
@@ -35,7 +35,8 @@ def test_sampler_follows_exact_distribution(case, tau):
         sampler.reset(30)
         idx = lookup[_codes(sampler.fields)]
         counts += np.bincount(idx, minlength=len(W))
-        assert 0.05 < sampler.acceptance < 0.95
+        acceptance = sampler.acceptance
+        assert acceptance is not None and 0.05 < acceptance < 0.95
     ntot = nsamples * nrep
 
     # chi-square test, lumping the rare configurations into one bin
@@ -142,7 +143,11 @@ def test_delayed_sweep_matches_brute_force(case, per_slice, monkeypatch):
     for tols in ((0.0, 0.0), (np.inf, np.inf), (np.inf, 0.0)):
         monkeypatch.setattr(sampler, "RESIDUAL_CARRY", tols[0])
         monkeypatch.setattr(sampler, "RESIDUAL_ONE_STEP", tols[1])
-        sweep = jax.jit(lambda *a: sweep_fields(backend, *a, 2, None))  # traced anew
+        sweep = jax.jit(  # traced anew
+            lambda shared, x, keydata, nsweeps: sweep_fields(
+                backend, shared, x, keydata, nsweeps, 2, None
+            )
+        )
         x_new, _, nacc = sweep(shared, x, keydata, np.int32(nsweeps))
         assert np.array_equal(np.asarray(x_new), x_ref), tols
         assert np.array_equal(np.asarray(nacc), nacc_ref), tols
@@ -163,7 +168,7 @@ def test_carried_inverse(case):
     def one_side(shared, x, keys):
         basis = sampler._sweep_basis(backend, shared)
         F_bra = sampler._propagate_t(backend, shared.lam, x[:, 1], basis[0], basis[2])
-        nacc = np.zeros(nchains, np.int32)
+        nacc = jnp.zeros(nchains, jnp.int32)
         out = sampler._sweep_side(
             backend, basis, shared.lam, x[:, 0], F_bra, keys, nacc, 2
         )

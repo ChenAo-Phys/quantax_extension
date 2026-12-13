@@ -18,8 +18,8 @@ def test_weight_and_energy_match_fock_space(case, per_slice):
     model = build(case, per_slice=per_slice)
     state = vaq.AFState(model)
     _, x, W, e = exact(model)
-    assert np.allclose(W.imag, 0, atol=1e-12)
-    W, e = W.real, e.real
+    assert np.allclose(np.imag(W), 0, atol=1e-12)
+    W, e = np.real(W), np.real(e)
     sign, logabs, eloc = (np.asarray(v) for v in state.measure(x))
 
     # weights agree up to one constant factor, signs agree exactly
@@ -52,7 +52,9 @@ def test_per_slice_parameters():
     nparams = shared.projector.nparams
     assert model.projector.alpha.shape == (model.nslices + 1, nparams)
     assert model.projector.get("mu").shape == (model.nslices + 1, model.nsites)
-    for a, b in zip(jax.tree.leaves(shared.prepare()), jax.tree.leaves(model.prepare())):
+    for a, b in zip(
+        jax.tree.leaves(shared.prepare()), jax.tree.leaves(model.prepare())
+    ):
         assert np.array_equal(a, b)
 
     H, tau = qtx.operator.Hubbard(5.0), 1.0
@@ -73,7 +75,7 @@ def test_auxiliary_fields_reproduce_interaction():
     lam = np.arccosh(np.exp(h * T.U / 2))
     total = sum(fock.hs_factor(lam, s[0]) for s in all_fields(1, fock.N))
     V = sum(
-        T.U[i] * np.diag(fock.n[i] @ fock.n[i + fock.N]).real for i in range(fock.N)
+        T.U[i] * np.real(np.diag(fock.n[i] @ fock.n[i + fock.N])) for i in range(fock.N)
     )
     assert np.allclose(total, 2**fock.N * np.exp(-h * V))
 
@@ -195,7 +197,8 @@ def test_spin_blocks_match_general_determinant():
         model = vaq.VAFQMC(Hubbard(4.0), 0.8, None, proj, nslices=3)
         return vaq.AFState(model)
 
-    x = np.random.default_rng(0).choice([-1, 1], size=(32, 2, 3, 4)).astype(np.int8)
+    x = np.random.default_rng(0).choice([-1, 1], size=(32, 2, 3, 4))
+    x = jnp.asarray(x, jnp.int8)
     blocks, general = make((2, 2)), make(4)
     assert blocks.model.backend.nblocks == 2 and general.model.backend.nblocks == 1
     for a, b in zip(blocks.measure(x), general.measure(x)):

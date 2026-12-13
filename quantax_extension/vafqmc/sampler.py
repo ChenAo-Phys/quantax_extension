@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 from jax import lax
+from jax.typing import ArrayLike
 import equinox as eqx
 from quantax.global_defs import get_subkeys
 from quantax.utils import shmap, to_distributed_array
@@ -502,7 +503,7 @@ class AFSampler:
         nsamples: int,
         thermal_sweeps: int = 20,
         sweep_steps: int = 1,
-        initial_fields: jax.Array | None = None,
+        initial_fields: ArrayLike | None = None,
         delay: int = 32,
         refresh: int | None = None,
     ):
@@ -591,7 +592,7 @@ class AFSampler:
         return x, jnp.sum(nacc)
 
     def reset(
-        self, nsweeps: int | None = None, initial_fields: jax.Array | None = None
+        self, nsweeps: int | None = None, initial_fields: ArrayLike | None = None
     ) -> None:
         """
         Reset all Markov chains and thermalise them.

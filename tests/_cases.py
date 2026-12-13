@@ -1,5 +1,6 @@
 """Small VAFQMC models with their exact Fock-space references."""
 
+from typing import Any
 import numpy as np
 import jax.numpy as jnp
 import equinox as eqx
@@ -25,18 +26,22 @@ def build(case: str, tau: float | None = None, per_slice: bool = False) -> vaq.V
 
 
 def _build(case: str, tau: float | None, per_slice: bool) -> vaq.VAFQMC:
-    fermion = dict(particle_type="spinful_fermion")
+    fermion: dict[str, Any] = dict(particle_type="spinful_fermion")
     if case == "det":
         # closed shell with anti-periodic boundary, half filling
         qtx.sites.Chain(4, boundary=-1, Nparticles=(2, 2), **fermion)
         proj = [vaq.hopping(0.1), vaq.spin_field(0.2, staggered=True)]
-        return vaq.VAFQMC(Hubbard(4.0), tau or 0.6, None, proj, nslices=2, per_slice=per_slice)
+        return vaq.VAFQMC(
+            Hubbard(4.0), tau or 0.6, None, proj, nslices=2, per_slice=per_slice
+        )
     if case == "det_doped":
         # doped, with next-nearest hopping: some weights are negative
         qtx.sites.Chain(4, boundary=0, Nparticles=(2, 1), **fermion)
         H = Hubbard(6.0, [1.0, 0.6], [1, 2])
         ref = [vaq.spin_field(0.2, staggered=True)]
-        return vaq.VAFQMC(H, tau or 1.6, ref, [vaq.hopping(0.2, 2)], nslices=1, per_slice=per_slice)
+        return vaq.VAFQMC(
+            H, tau or 1.6, ref, [vaq.hopping(0.2, 2)], nslices=1, per_slice=per_slice
+        )
     if case == "det_mixing":
         # spin-flip fields, two slices with a trainable geometric Trotter step
         qtx.sites.Chain(3, boundary=0, Nparticles=3, **fermion)
@@ -48,7 +53,9 @@ def _build(case: str, tau: float | None, per_slice: bool) -> vaq.VAFQMC:
             vaq.spin_field(0.2, "site", axis="x"),
             vaq.chemical_potential(0.1, "site"),
         ]
-        return vaq.VAFQMC(Hubbard(5.0), tau or 1.0, ref, proj, nslices=2, per_slice=per_slice)
+        return vaq.VAFQMC(
+            Hubbard(5.0), tau or 1.0, ref, proj, nslices=2, per_slice=per_slice
+        )
     if case in ("bcs", "hfb"):
         qtx.sites.Chain(3, boundary=0, **fermion)
         H = Hubbard(6.0, [1.0, 0.7], [1, 2]) - _mu_term(3, 2.0)
@@ -92,7 +99,7 @@ def exact(model: vaq.VAFQMC):
     T = model.hubbard
     fock = FockRef(T.K, T.U, T.const)
     x, W, e, _ = fock.exact(model, reference_vector(model, fock))
-    return fock, x, W, e
+    return fock, jnp.asarray(x), W, e
 
 
 def exact_energy(model: vaq.VAFQMC) -> float:

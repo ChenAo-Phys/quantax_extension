@@ -1,7 +1,9 @@
 from __future__ import annotations
+from operator import add
+from collections.abc import Iterable
 from typing import BinaryIO
 from pathlib import Path
-from functools import partial
+from functools import partial, reduce
 from warnings import warn
 import jax
 import jax.numpy as jnp
@@ -17,6 +19,10 @@ from quantax.utils import (
 from .model import VAFQMC, Shared, measure, overlap, log_scalar
 from .utils import Static
 from .wick import wick_expectation, wick_terms
+
+
+def _add(terms: Iterable[jax.Array]) -> jax.Array:
+    return reduce(add, terms)
 
 
 def _replicate(tree):
@@ -263,10 +269,10 @@ class AFState:
             def flat_product(c: jax.Array, j: jax.Array) -> jax.Array:
                 return jnp.tensordot(c, j, axes=j.ndim - 1)
 
-            def contract_slices(cot: Shared) -> jax.Array:
+            def contract_slices(cot: Shared, Jc: Shared) -> jax.Array:
                 # the factor applied first enters only phi_in, the next ones props
-                first = sum(map(flat_product, cot.phi_in, Jc.phi_in))
-                rest = sum(
+                first = _add(map(flat_product, cot.phi_in, Jc.phi_in))
+                rest = _add(
                     jnp.einsum("bl...,l...p->blp", c, j)
                     for c, j in zip(cot.props, Jc.props)
                 )
@@ -274,11 +280,8 @@ class AFState:
                 return jnp.concatenate([first[:, None], rest], axis=1)[:, ::-1]
 
             def contract(cot: Shared) -> jax.Array:
-                terms = list(map(flat_product, jax.tree.leaves(cot), jax.tree.leaves(J)))
-                out = terms[0]
-                for t in terms[1:]:
-                    out = out + t
-                return assemble(out, None if Jc is None else contract_slices(cot))
+                out = _add(map(flat_product, jax.tree.leaves(cot), jax.tree.leaves(J)))
+                return assemble(out, None if Jc is None else contract_slices(cot, Jc))
 
             dlogw = contract(pullback((one, zero.astype(eloc.dtype)))[0])
             deloc = contract(pullback((zero, jnp.ones_like(eloc)))[0])

@@ -18,6 +18,8 @@ wavefunction, which the VMC estimator ``Operator.Oloc`` reproduces as well (see
 `test_mf_expectation_matches_vmc_estimator`).
 """
 
+from functools import reduce
+from operator import add
 import numpy as np
 import jax
 import jax.flatten_util
@@ -227,12 +229,13 @@ def test_pf_state_matches_fock_space(cplx):
     L = 4
     Chain(L, boundary=1, particle_type=qtx.PARTICLE_TYPE.spinless_fermion)
     rng = np.random.default_rng(40)
-    state = fmf.GeneralPfState(fmf.GeneralPf(F=jnp.asarray(_antisym(rng, L, cplx))))
+    model = fmf.GeneralPf(F=jnp.asarray(_antisym(rng, L, cplx)))
+    state = fmf.GeneralPfState(model)
     assert state.is_paired()
 
     # odd strings vanish by parity
     op = _random_op(rng, L, _PAIRING + ["+--"], cplx=cplx)
-    exact = _exact_expectation(_fock_space_psi(np.asarray(state.model.F_full)), op)
+    exact = _exact_expectation(_fock_space_psi(np.asarray(model.F_full)), op)
     _assert_close(state.mf_expectation(op), exact)
 
 
@@ -293,8 +296,9 @@ def test_spin_operators_map_to_abrikosov_fermions():
     Chain(L, boundary=1)  # spin-1/2 chain
     rng = np.random.default_rng(30)
     U = jnp.asarray(_random(rng, (2 * L, L), True))  # 2L Abrikosov modes, half filling
-    state = fmf.GeneralDetState(fmf.GeneralDet(U=U))
-    rho = np.asarray(fmf.GeneralDetState.rho_from_model(state.model))
+    model = fmf.GeneralDet(U=U)
+    state = fmf.GeneralDetState(model)
+    rho = np.asarray(fmf.GeneralDetState.rho_from_model(model))
 
     # two-spin terms, including same-site products and the "I" padding, and constants
     opstrs = ["+-", "-+", "zz", "xx", "yy", "xy", "zx", "+z", "y-", "Ixz", "I", "II"]
@@ -401,7 +405,9 @@ def test_hartree_fock_descent_lowers_the_energy():
     L, Nparticles = 4, (2, 1)
     _spinful_chain(L, Nparticles)
     H = Hubbard(U=4.0)
-    nop = sum(qtx.operator.number_u(i) + qtx.operator.number_d(i) for i in range(L))
+    nop = reduce(
+        add, (qtx.operator.number_u(i) + qtx.operator.number_d(i) for i in range(L))
+    )
     state = fmf.UnrestrictedDetState()
     energies = []
     for _ in range(20):

@@ -50,8 +50,10 @@ def test_sr_reaches_exact_optimum():
         state.update(0.1 * step)
     E1 = f(np.asarray(state.get_params_flatten()))
     assert E1 < E0 - 0.8 * (E0 - best.fun)
-    assert abs(optimizer.energy - E1) < 6 * optimizer.energy_error + 1e-3
-    assert 0 < optimizer.sign <= 1
+    E, dE, sign = optimizer.energy, optimizer.energy_error, optimizer.sign
+    assert E is not None and dE is not None and sign is not None
+    assert abs(E - E1) < 6 * dE + 1e-3
+    assert 0 < sign <= 1
 
 
 def test_adam_lowers_energy():

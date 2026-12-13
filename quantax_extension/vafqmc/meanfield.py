@@ -25,7 +25,7 @@ from typing import Callable, Sequence
 import numpy as np
 import jax
 import jax.numpy as jnp
-from jax.typing import DTypeLike
+from jax.typing import ArrayLike, DTypeLike
 import equinox as eqx
 from quantax.operator import Operator
 from .hamiltonian import HubbardTerms, check_lattice, parse_hubbard
@@ -113,7 +113,9 @@ def _site_term(name, kind, init, group, sign) -> MFTerm:
     return MFTerm(name, _init_values(init, ngroups), np.array(idx), np.array(coef))
 
 
-def chemical_potential(init=0.0, group: _Group = None, name: str = "mu") -> MFTerm:
+def chemical_potential(
+    init: ArrayLike = 0.0, group: _Group = None, name: str = "mu"
+) -> MFTerm:
     r"""
     :math:`-\sum_i \mu_{g(i)} n_i`.
 
@@ -130,7 +132,7 @@ def chemical_potential(init=0.0, group: _Group = None, name: str = "mu") -> MFTe
 
 
 def spin_field(
-    init=0.0,
+    init: ArrayLike = 0.0,
     group: _Group = None,
     axis: str = "z",
     staggered: bool = False,
@@ -181,7 +183,7 @@ def _bonds(n_neighbor: int):
 
 
 def hopping(
-    init=0.0,
+    init: ArrayLike = 0.0,
     n_neighbor: int = 1,
     axis: int | None = None,
     group: _Group = None,
@@ -213,7 +215,7 @@ def hopping(
 
 
 def singlet_pairing(
-    init=0.0,
+    init: ArrayLike = 0.0,
     n_neighbor: int = 1,
     form: str = "d",
     group: _Group = None,
@@ -262,7 +264,11 @@ def singlet_pairing(
 
 
 def stripe_terms(
-    W: int, af=0.0, mu=0.0, axis: int = 0, hopping_terms: bool = True
+    W: int,
+    af: ArrayLike = 0.0,
+    mu: ArrayLike = 0.0,
+    axis: int = 0,
+    hopping_terms: bool = True,
 ) -> list[MFTerm]:
     r"""
     The stripe parametrisation of Eq. (19) of the VAFQMC paper, with ``4 W``
@@ -318,7 +324,7 @@ def uniform_terms(
     return terms
 
 
-def site_field_terms(density=0.0, sz=0.0) -> list[MFTerm]:
+def site_field_terms(density: ArrayLike = 0.0, sz: ArrayLike = 0.0) -> list[MFTerm]:
     r"""
     Site-dependent charge and spin fields
     :math:`\sum_i \rho_i n_i + \sum_i m_i (n_{i\uparrow} - n_{i\downarrow})`, with
