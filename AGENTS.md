@@ -45,3 +45,19 @@ A field configuration has shape `(2, nlayers, Nsites)`: ket fields first, then b
 - Run `pytest tests -q -p no:warnings` from the repo root. The tests run on CPU (`JAX_PLATFORMS=cpu` is set in `tests/conftest.py`) and compare against exact Fock-space references on small systems (`tests/_fock.py`).
 - Set `XLA_FLAGS="--xla_force_host_platform_device_count=4"` to run the same tests on 4 emulated devices.
 - An exact reference enumerates all auxiliary fields, so keep `nlayers * Nsites <= 8` when all pairs of bra and ket fields are needed.
+
+## Fermion mean field
+
+### Scope
+`fermion_mf` holds the fermionic mean-field states that quantax removed in its commit `cc4ac0a` ("remove mean-field fermion wavefunctions"). Their energy is exact by Wick's theorem, so they are trained by exact gradients: Hartree-Fock for determinants, Hartree-Fock-Bogoliubov for paired states. Only `GeneralDetState`, `RestrictedDetState`, `UnrestrictedDetState`, `SingletPairState` and `GeneralPfState` were migrated; `MultiDet`, `MultiPf`, `PartialPair` and their states were not.
+
+### Layout
+The package lives in `quantax_extension/fermion_mf/` and is imported as `from quantax_extension import fermion_mf as fmf`.
+
+- `model.py`: `RestrictedDet` and `UnrestrictedDet`, deleted from quantax. They use the private helpers `_check_dtype`, `_init_spinless_orbs` and `_to_comp_mat` of `quantax.model.fermion_mf`. `GeneralDet`, `GeneralPf` and `SingletPair` stay in quantax and are re-exported by `fermion_mf`.
+- `state.py`: `MeanFieldFermionState`, a `quantax.state.Variational`, and its five subclasses. Each subclass defines `rho_from_model` (ρ, and κ for paired states). `mf_expectation` contracts the `jax_op_list` of a quantax operator by Wick's theorem; spin operators are mapped to Abrikosov fermions. `get_step` returns the conjugated gradient of the exact energy and stores the energy in `energy`; `get_loss_fn` gives the energy as a function of the parameters, e.g. for BFGS. This Wick code is separate from `vafqmc/wick.py`, which came from the same quantax code but evaluates mixed estimators.
+- `examples/fermion_mf.ipynb`: the former quantax tutorial. It needs `optimistix` and matplotlib.
+
+### Test
+- `tests/test_fermion_mf.py` checks the states against expectations of the dense wavefunction (determinants), of the full Fock space (Pfaffians) and against finite differences of the energy (`get_step`). `tests/test_fermion_mf_model.py` checks `RestrictedDet` and `UnrestrictedDet` against the block-diagonal `GeneralDet`.
+- `tests/conftest.py` resets the quantax lattice, random key and memoized symmetries (`Identity`, whose basis would keep the dimension of an earlier lattice) around every test.
