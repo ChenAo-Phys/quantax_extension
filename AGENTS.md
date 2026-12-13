@@ -59,5 +59,5 @@ The package lives in `quantax_extension/fermion_mf/` and is imported as `from qu
 - `examples/fermion_mf.ipynb`: the former quantax tutorial. It needs `optimistix` and matplotlib.
 
 ### Test
-- `tests/test_fermion_mf.py` checks the states against expectations of the dense wavefunction (determinants), of the full Fock space (Pfaffians) and against finite differences of the energy (`get_step`). `tests/test_fermion_mf_model.py` checks `RestrictedDet` and `UnrestrictedDet` against the block-diagonal `GeneralDet`.
+- `tests/test_fermion_mf.py` needs QuSpin (in the `test` extra), which quantax uses for `Operator.todense` and the basis. It checks the states against expectations of the dense wavefunction (determinants), of the full Fock space (Pfaffians) and against finite differences of the energy (`get_step`). `tests/test_fermion_mf_model.py` checks `RestrictedDet` and `UnrestrictedDet` against the block-diagonal `GeneralDet`.
 - `tests/conftest.py` resets the quantax lattice, random key and memoized symmetries (`Identity`, whose basis would keep the dimension of an earlier lattice) around every test.

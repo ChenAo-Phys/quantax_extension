@@ -31,8 +31,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest", "scipy>=1.14.0"]
-dev = ["pytest", "scipy>=1.14.0", "black", "pyright"]
+# QuSpin builds the dense references of the fermion_mf tests (Operator.todense and
+# the basis); quantax lists it only in its "full" extra.
+test = ["pytest", "scipy>=1.14.0", "quspin>=1.0.0"]
+dev = ["pytest", "scipy>=1.14.0", "quspin>=1.0.0", "black", "pyright"]
 
 [tool.setuptools.packages.find]
 where = ["."]
