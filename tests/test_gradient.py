@@ -5,11 +5,14 @@ from quantax_extension import vafqmc as vaq
 from _cases import build, exact, exact_energy
 
 
+@pytest.mark.parametrize("per_slice", [False, True])
 @pytest.mark.parametrize("case", ["det", "det_mixing", "bcs", "hfb"])
-def test_energy_gradient_matches_finite_differences(case):
+def test_energy_gradient_matches_finite_differences(case, per_slice):
     """Eq. (16) of the VAFQMC paper, evaluated with exact weights over all field
-    configurations, is the derivative of the exact energy of the ansatz."""
-    state = vaq.AFState(build(case, tau=0.8 if case in ("bcs", "hfb") else None))
+    configurations, is the derivative of the exact energy of the ansatz. With
+    ``per_slice``, this checks the coloured Jacobian of `AFState.jacobian`."""
+    tau = 0.8 if case in ("bcs", "hfb") else None
+    state = vaq.AFState(build(case, tau, per_slice))
     theta = np.asarray(state.get_params_flatten())
     _, x, W, e = exact(state.model)
 

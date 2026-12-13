@@ -107,9 +107,14 @@ def _reference_sweeps(model, x, keydata, nsweeps):
     return x, nacc
 
 
-@pytest.mark.parametrize("case", ["det", "det_doped", "det_mixing", "bcs", "hfb"])
-def test_delayed_sweep_matches_brute_force(case, monkeypatch):
-    model = build(case, 1.0)
+@pytest.mark.parametrize(
+    "case,per_slice",
+    [(c, False) for c in ["det", "det_doped", "det_mixing", "bcs", "hfb"]]
+    + [("det_mixing", True), ("hfb", True)],
+)
+def test_delayed_sweep_matches_brute_force(case, per_slice, monkeypatch):
+    # with per_slice, the propagators of all layers differ
+    model = build(case, 1.0, per_slice)
     backend, shared = model.backend, model.prepare()
     nchains, nsweeps = 32, 2
     x = np.asarray(jr.randint(jr.key(1), (nchains, *model.field_shape), 0, 2)) * 2 - 1

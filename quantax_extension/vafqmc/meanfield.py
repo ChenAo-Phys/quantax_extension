@@ -334,9 +334,14 @@ class MFHamiltonian(eqx.Module):
     """
     A mean-field Hamiltonian that is linear in its parameters. Build it with
     `mean_field`.
+
+    The parameters may carry leading batch dimensions, ``alpha`` of shape
+    ``(..., nparams)``, for a batch of Hamiltonians of the same form, e.g. one per
+    one-body factor of a `~quantax_extension.vafqmc.VAFQMC` with ``per_slice=True``.
+    The matrices then have the same leading dimensions.
     """
 
-    #: The variational parameters.
+    #: The variational parameters, shape ``(..., nparams)``.
     alpha: jax.Array
     #: The name of the term of every parameter.
     names: tuple[str, ...] = eqx.field(static=True)
@@ -358,32 +363,37 @@ class MFHamiltonian(eqx.Module):
 
     @property
     def nparams(self) -> int:
-        return self.alpha.size
+        """Number of parameters of one Hamiltonian, without batch dimensions."""
+        return self.alpha.shape[-1]
 
     def get(self, name: str) -> jax.Array:
-        """The parameters of the term ``name``."""
+        """The parameters of the term ``name``, shape ``(..., nterm)``."""
         mask = np.array([n == name for n in self.names])
         if not mask.any():
             raise KeyError(f"No term named '{name}', available: {set(self.names)}.")
-        return self.alpha[np.flatnonzero(mask)]
+        return self.alpha[..., np.flatnonzero(mask)]
 
     def h(self) -> jax.Array:
         """The normal part :math:`h(\\alpha)`, a Hermitian matrix."""
-        h = self._h0.array(self.alpha.dtype)
+        alpha = self.alpha
+        h0 = self._h0.array(alpha.dtype)
+        h = jnp.broadcast_to(h0, alpha.shape[:-1] + h0.shape)
         idx = self._h_idx.value
         if idx.shape[0] > 0:
-            vals = self.alpha[idx[:, 0]] * self._h_coef.array(self.alpha.dtype)
-            h = h.at[idx[:, 1], idx[:, 2]].add(vals)
+            vals = alpha[..., idx[:, 0]] * self._h_coef.array(alpha.dtype)
+            h = h.at[..., idx[:, 1], idx[:, 2]].add(vals)
         return h
 
     def delta(self) -> jax.Array | None:
         """The pairing part :math:`\\Delta(\\alpha)`, antisymmetric, or ``None``."""
         if not self.pairing:
             return None
+        alpha = self.alpha
         M = self.nmodes
         idx = self._d_idx.value
-        vals = self.alpha[idx[:, 0]] * self._d_coef.array(self.alpha.dtype)
-        return jnp.zeros((M, M), self.alpha.dtype).at[idx[:, 1], idx[:, 2]].add(vals)
+        vals = alpha[..., idx[:, 0]] * self._d_coef.array(alpha.dtype)
+        delta = jnp.zeros(alpha.shape[:-1] + (M, M), alpha.dtype)
+        return delta.at[..., idx[:, 1], idx[:, 2]].add(vals)
 
 
 def mean_field(

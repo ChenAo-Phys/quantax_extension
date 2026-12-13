@@ -211,16 +211,41 @@ class AFState:
     def _jacobian_fn(self, model: VAFQMC, x: jax.Array):
         backend = model.backend
         terms = model.energy_terms
-        flat, unravel = self._ravel(model)
+        params, static = self.partition(model)
+        if model.per_slice:
+            # The parameters alpha_i of the one-body factors are split from the
+            # others. Every leaf of `Shared` depends on one alpha_i at most (see
+            # `VAFQMC.prepare`), so shifting all of them by the same c gives the
+            # derivatives with respect to every alpha_i in one Jacobian (a
+            # colouring of the block-diagonal Jacobian).
+            spec = jax.tree.map(lambda _: False, params)
+            spec = eqx.tree_at(lambda m: m.projector.alpha, spec, True)
+            sliced, params = eqx.partition(params, spec)
+            c0 = jnp.zeros(model.projector.nparams, self._dtype)
+        else:
+            sliced, c0 = None, jnp.zeros(0, self._dtype)
+        flat, unravel = jfu.ravel_pytree(params)
 
-        def prepare(flat: jax.Array) -> Shared:
-            return unravel(flat).prepare()._replace(chart=None)
+        def prepare(flat: jax.Array, c: jax.Array) -> Shared:
+            trees = [unravel(flat), static]
+            if sliced is not None:
+                trees.append(jax.tree.map(lambda a: a + c, sliced))
+            return eqx.combine(*trees).prepare()._replace(chart=None)
 
-        shared = prepare(flat)
+        shared = prepare(flat, c0)
         # derivative of the field-independent part, shared by all samples
-        J = jax.jacfwd(prepare)(flat)
+        J = jax.jacfwd(prepare)(flat, c0)
+        Jc = jax.jacfwd(prepare, argnums=1)(flat, c0) if sliced is not None else None
 
-        def fn(shared: Shared, J: Shared, xb: jax.Array):
+        def assemble(d_other: jax.Array, d_sliced: jax.Array | None) -> jax.Array:
+            if d_sliced is None:
+                return d_other
+            tree = jax.vmap(unravel)(d_other)
+            tree_s = eqx.tree_at(lambda m: m.projector.alpha, sliced, d_sliced)
+            # in the order of `get_params_flatten`
+            return jax.vmap(lambda t: jfu.ravel_pytree(t)[0])(eqx.combine(tree, tree_s))
+
+        def fn(shared: Shared, J: Shared, Jc: Shared | None, xb: jax.Array):
             b = xb.shape[0]
             # one copy of `shared` per sample, so that a single reverse pass
             # gives the derivative of every sample
@@ -235,15 +260,25 @@ class AFState:
             (logw, eloc), pullback = jax.vjp(f, copies)
             one, zero = jnp.ones_like(logw), jnp.zeros_like(logw)
 
+            def flat_product(c: jax.Array, j: jax.Array) -> jax.Array:
+                return jnp.tensordot(c, j, axes=j.ndim - 1)
+
+            def contract_slices(cot: Shared) -> jax.Array:
+                # the factor applied first enters only phi_in, the next ones props
+                first = sum(map(flat_product, cot.phi_in, Jc.phi_in))
+                rest = sum(
+                    jnp.einsum("bl...,l...p->blp", c, j)
+                    for c, j in zip(cot.props, Jc.props)
+                )
+                # from the order of application to alpha_1, ..., alpha_{n+1}
+                return jnp.concatenate([first[:, None], rest], axis=1)[:, ::-1]
+
             def contract(cot: Shared) -> jax.Array:
-                terms = [
-                    c.reshape(b, -1) @ j.reshape(-1, j.shape[-1])
-                    for c, j in zip(jax.tree.leaves(cot), jax.tree.leaves(J))
-                ]
+                terms = list(map(flat_product, jax.tree.leaves(cot), jax.tree.leaves(J)))
                 out = terms[0]
                 for t in terms[1:]:
                     out = out + t
-                return out
+                return assemble(out, None if Jc is None else contract_slices(cot))
 
             dlogw = contract(pullback((one, zero.astype(eloc.dtype)))[0])
             deloc = contract(pullback((zero, jnp.ones_like(eloc)))[0])
@@ -251,13 +286,13 @@ class AFState:
 
         fn = chunk_map(
             fn,
-            in_axes=(None, None, 0),
+            in_axes=(None, None, None, 0),
             out_axes=0,
             chunk_size=self._backward_chunk,
             use_scan=True,
             shard_batch=True,
         )
-        return fn(shared, J, x)
+        return fn(shared, J, Jc, x)
 
     def jacobian(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
         r"""

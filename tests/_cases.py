@@ -2,6 +2,7 @@
 
 import numpy as np
 import jax.numpy as jnp
+import equinox as eqx
 import quantax as qtx
 from quantax.operator import Hubbard, number_u, number_d
 from quantax_extension import vafqmc as vaq
@@ -12,20 +13,30 @@ def _mu_term(N, mu):
     return mu * sum((number_u(i) + number_d(i) for i in range(N)), start=0)
 
 
-def build(case: str, tau: float | None = None) -> vaq.VAFQMC:
-    """Build the lattice (a global of quantax) and the model of a test case."""
+def build(case: str, tau: float | None = None, per_slice: bool = False) -> vaq.VAFQMC:
+    """Build the lattice (a global of quantax) and the model of a test case. With
+    ``per_slice``, the one-body factors get distinct projector parameters."""
+    model = _build(case, tau, per_slice)
+    if per_slice:
+        alpha = np.asarray(model.projector.alpha)
+        alpha = alpha + 0.2 * np.random.default_rng(0).standard_normal(alpha.shape)
+        model = eqx.tree_at(lambda m: m.projector.alpha, model, jnp.asarray(alpha))
+    return model
+
+
+def _build(case: str, tau: float | None, per_slice: bool) -> vaq.VAFQMC:
     fermion = dict(particle_type="spinful_fermion")
     if case == "det":
         # closed shell with anti-periodic boundary, half filling
         qtx.sites.Chain(4, boundary=-1, Nparticles=(2, 2), **fermion)
         proj = [vaq.hopping(0.1), vaq.spin_field(0.2, staggered=True)]
-        return vaq.VAFQMC(Hubbard(4.0), tau or 0.6, None, proj, nslices=2)
+        return vaq.VAFQMC(Hubbard(4.0), tau or 0.6, None, proj, nslices=2, per_slice=per_slice)
     if case == "det_doped":
         # doped, with next-nearest hopping: some weights are negative
         qtx.sites.Chain(4, boundary=0, Nparticles=(2, 1), **fermion)
         H = Hubbard(6.0, [1.0, 0.6], [1, 2])
         ref = [vaq.spin_field(0.2, staggered=True)]
-        return vaq.VAFQMC(H, tau or 1.6, ref, [vaq.hopping(0.2, 2)], nslices=1)
+        return vaq.VAFQMC(H, tau or 1.6, ref, [vaq.hopping(0.2, 2)], nslices=1, per_slice=per_slice)
     if case == "det_mixing":
         # spin-flip fields, two slices with a trainable geometric Trotter step
         qtx.sites.Chain(3, boundary=0, Nparticles=3, **fermion)
@@ -37,7 +48,7 @@ def build(case: str, tau: float | None = None) -> vaq.VAFQMC:
             vaq.spin_field(0.2, "site", axis="x"),
             vaq.chemical_potential(0.1, "site"),
         ]
-        return vaq.VAFQMC(Hubbard(5.0), tau or 1.0, ref, proj, nslices=2)
+        return vaq.VAFQMC(Hubbard(5.0), tau or 1.0, ref, proj, nslices=2, per_slice=per_slice)
     if case in ("bcs", "hfb"):
         qtx.sites.Chain(3, boundary=0, **fermion)
         H = Hubbard(6.0, [1.0, 0.7], [1, 2]) - _mu_term(3, 2.0)
@@ -50,7 +61,7 @@ def build(case: str, tau: float | None = None) -> vaq.VAFQMC:
         if case == "hfb":
             ref.append(vaq.spin_field(0.6, axis="x", staggered=True))
             proj.append(vaq.spin_field(0.5, "site", axis="x"))
-        return vaq.VAFQMC(H, tau or 1.6, ref, proj, nslices=2)
+        return vaq.VAFQMC(H, tau or 1.6, ref, proj, nslices=2, per_slice=per_slice)
     raise ValueError(case)
 
 

@@ -25,7 +25,7 @@ Requirements: Python 3.11-3.13, `jax>=0.8`, `equinox`, `quantax 0.4.x` and `ferm
 
 ## VAFQMC
 
-The ansatz applies a projector to a mean-field reference state. The projector alternates one-body propagators with Hubbard-Stratonovich decoupled interaction factors. Everything is differentiable: the mean-field parameters of the reference state and of the projector are optimized together with the Trotter steps. Use stochastic reconfiguration (SR) or Adam for this.
+The ansatz applies a projector to a mean-field reference state. The projector alternates one-body propagators with Hubbard-Stratonovich decoupled interaction factors. Everything is differentiable: the mean-field parameters of the reference state and of the projector are optimized together with the Trotter steps. Use stochastic reconfiguration (SR) or Adam for this. By default all one-body propagators share the projector parameters; with `VAFQMC(..., per_slice=True)` each of them has its own.
 
 - **Gaussian-state backends**:
   - `det`: Slater determinants, one block per spin when `(Nup, Ndown)` is conserved.

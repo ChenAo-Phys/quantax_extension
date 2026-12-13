@@ -12,9 +12,10 @@ CASES = ["det", "det_doped", "det_mixing", "bcs", "hfb"]
 NEGATIVE = {"det_doped", "bcs", "hfb"}
 
 
+@pytest.mark.parametrize("per_slice", [False, True])
 @pytest.mark.parametrize("case", CASES)
-def test_weight_and_energy_match_fock_space(case):
-    model = build(case)
+def test_weight_and_energy_match_fock_space(case, per_slice):
+    model = build(case, per_slice=per_slice)
     state = vaq.AFState(model)
     _, x, W, e = exact(model)
     assert np.allclose(W.imag, 0, atol=1e-12)
@@ -27,7 +28,8 @@ def test_weight_and_energy_match_fock_space(case):
     if model.backend.name == "det":
         assert abs(np.mean(offset)) < 1e-10
     assert np.array_equal(sign, np.sign(W))
-    assert (np.mean(W < 0) > 0.01) == (case in NEGATIVE)
+    if not per_slice:
+        assert (np.mean(W < 0) > 0.01) == (case in NEGATIVE)
 
     # local energies, compared through W e which stays regular where W -> 0
     # (the worst configurations sit next to zeros of W, with cond(O) ~ 1e9)
@@ -38,6 +40,28 @@ def test_weight_and_energy_match_fock_space(case):
     E = np.sum(W * e) / np.sum(W)
     w = np.exp(logabs - logabs.max())
     assert np.isclose(np.sum(w * sign * eloc) / np.sum(w * sign), E, atol=1e-9)
+
+
+def test_per_slice_parameters():
+    """The parameters of every one-body factor start from those of the shared
+    projector, and a projector with parameters per factor is taken as it is."""
+    import jax
+    from _cases import _build
+
+    shared, model = _build("det_mixing", None, False), _build("det_mixing", None, True)
+    nparams = shared.projector.nparams
+    assert model.projector.alpha.shape == (model.nslices + 1, nparams)
+    assert model.projector.get("mu").shape == (model.nslices + 1, model.nsites)
+    for a, b in zip(jax.tree.leaves(shared.prepare()), jax.tree.leaves(model.prepare())):
+        assert np.array_equal(a, b)
+
+    H, tau = qtx.operator.Hubbard(5.0), 1.0
+    same = vaq.VAFQMC(H, tau, model.reference, model.projector, per_slice=True)
+    assert np.array_equal(same.projector.alpha, model.projector.alpha)
+    with pytest.raises(ValueError, match="should have shape"):
+        vaq.VAFQMC(H, tau, model.reference, model.projector)
+    with pytest.raises(ValueError, match="should have shape"):
+        vaq.VAFQMC(H, tau, model.reference, model.projector, nslices=3, per_slice=True)
 
 
 def test_auxiliary_fields_reproduce_interaction():

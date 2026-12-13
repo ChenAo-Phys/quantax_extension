@@ -60,11 +60,16 @@ class VAFQMC(eqx.Module):
     Gaussian states. A configuration ``x`` of shape ``(2, nlayers, Nsites)`` holds
     the fields of the ket ``x[0]`` and of the bra ``x[1]``, with the layers in the
     order they act on the reference state.
+
+    With ``per_slice=True``, every one-body factor has its own parameters,
+    :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}` for :math:`i = 1, ..., n + 1`.
     """
 
     #: Mean-field Hamiltonian whose ground state is the reference state.
     reference: MFHamiltonian
-    #: Mean-field Hamiltonian of the projector.
+    #: Mean-field Hamiltonian of the projector. With ``per_slice``, its parameters
+    #: have shape ``(nslices + 1, nparams)``, row ``i - 1`` holding
+    #: :math:`\alpha_i` of the factor :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}`.
     projector: MFHamiltonian
     #: Parameters of the Trotter steps.
     trotter: jax.Array
@@ -75,6 +80,7 @@ class VAFQMC(eqx.Module):
     tau: float = eqx.field(static=True)
     nslices: int = eqx.field(static=True)
     trotter_mode: str = eqx.field(static=True)
+    per_slice: bool = eqx.field(static=True)
     backend: Backend = eqx.field(static=True)
     _terms: HubbardTerms = eqx.field(static=True)
     _energy: Static = eqx.field(static=True)
@@ -89,6 +95,7 @@ class VAFQMC(eqx.Module):
         backend: str | None = None,
         nslices: int | None = None,
         trotter: str = "geometric",
+        per_slice: bool = False,
         dtype: DTypeLike = jnp.float64,
     ):
         r"""
@@ -118,6 +125,13 @@ class VAFQMC(eqx.Module):
             :math:`h_i \propto \gamma^{i-1}` with one parameter, ``"free"`` for
             independent steps, or ``"fixed"`` for equal steps without parameters.
             The one-body steps are :math:`t_i = (h_i + h_{i-1}) / 2`.
+        :param per_slice:
+            Whether every one-body factor
+            :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}`, :math:`i = 1, ..., n + 1`,
+            has its own parameters :math:`\alpha_i` instead of sharing one
+            :math:`\alpha`. They all start from the initial values of
+            ``projector``, unless it is a `MFHamiltonian` whose parameters already
+            have shape ``(n + 1, nparams)``.
         :param dtype: The data type of the parameters.
         """
         require_x64(dtype)
@@ -142,6 +156,21 @@ class VAFQMC(eqx.Module):
             raise ValueError("`nslices` should be at least 1.")
         self.tau = tau
         self.nslices = int(nslices)
+
+        if self.reference.alpha.ndim != 1:
+            raise ValueError("The parameters of `reference` should be a 1D array.")
+        self.per_slice = bool(per_slice)
+        nfactors = self.nslices + 1
+        alpha = self.projector.alpha
+        if self.per_slice and alpha.ndim == 1:
+            alpha = jnp.tile(alpha, (nfactors, 1))
+            self.projector = eqx.tree_at(lambda mf: mf.alpha, self.projector, alpha)
+        expected = (nfactors, alpha.shape[-1]) if self.per_slice else alpha.shape[-1:]
+        if alpha.shape != expected:
+            raise ValueError(
+                f"The parameters of `projector` should have shape {expected} with "
+                f"per_slice={self.per_slice}, got {alpha.shape}."
+            )
 
         if trotter not in ("geometric", "free", "fixed"):
             raise ValueError("`trotter` should be 'geometric', 'free' or 'fixed'.")
@@ -228,7 +257,14 @@ class VAFQMC(eqx.Module):
         return jnp.asarray(self.backend.choose_chart(phi0))
 
     def prepare(self) -> Shared:
-        """Compute the field-independent part of the ansatz, see `Shared`."""
+        """
+        Compute the field-independent part of the ansatz, see `Shared`.
+
+        With ``per_slice``, every leaf of `Shared` depends on the parameters of at
+        most one one-body factor: ``phi_in`` on :math:`\\alpha_{n+1}` and
+        ``props[..., l, :, :]`` on :math:`\\alpha_{n-l}`.
+        `~quantax_extension.vafqmc.AFState.jacobian` relies on this.
+        """
         backend = self.backend
         dtype = self.dtype
         G0 = backend.generator(self.reference.h(), self.reference.delta())
@@ -236,12 +272,22 @@ class VAFQMC(eqx.Module):
 
         h, t = self.steps()
         # in the order of application: t_{n+1}, h_n, t_n, ..., h_1, t_1
-        G = backend.generator(self.projector.h(), self.projector.delta())
-        props = tuple(expm_hermitian(Gb, t[::-1]) for Gb in G)
+        proj = self.projector
+        if self.per_slice:
+            G = jax.vmap(backend.generator)(proj.h()[::-1], _flip(proj.delta()))
+            expm = jax.vmap(lambda Gi, ti: expm_hermitian(Gi, ti[None])[0])
+            props = tuple(expm(Gb, t[::-1]) for Gb in G)
+        else:
+            G = backend.generator(proj.h(), proj.delta())
+            props = tuple(expm_hermitian(Gb, t[::-1]) for Gb in G)
         U = jnp.asarray(self._terms.U, dtype)
         lam = jnp.arccosh(jnp.exp(h[::-1, None] * U[None, :] / 2))
         phi_in = tuple(P[0] @ phi for P, phi in zip(props, phi0))
         return Shared(phi_in, tuple(P[1:] for P in props), lam, self.chart)
+
+
+def _flip(a: jax.Array | None) -> jax.Array | None:
+    return None if a is None else a[::-1]
 
 
 # ------------------------------------------------------------- batched evaluation

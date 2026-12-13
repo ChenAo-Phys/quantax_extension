@@ -92,11 +92,14 @@ class FockRef:
         h, t = (np.asarray(v) for v in model.steps())
         n = h.size
         proj = model.projector
-        delta = proj.delta()
-        Hmf = self.quad(
-            np.asarray(proj.h()), None if delta is None else np.asarray(delta)
-        )
-        A = [sla.expm(-ti * Hmf) for ti in t]  # A[i] = exp(-t_{i+1} H_MF)
+        hs = np.asarray(proj.h()).reshape(-1, self.M, self.M)
+        ds = proj.delta()
+        ds = [None] * len(hs) if ds is None else np.asarray(ds).reshape(hs.shape)
+        Hmf = [self.quad(hk, dk) for hk, dk in zip(hs, ds)]
+        if not model.per_slice:
+            Hmf = Hmf * (n + 1)
+        # A[i] = exp(-t_{i+1} H_MF(alpha_{i+1}))
+        A = [sla.expm(-ti * Hk) for ti, Hk in zip(t, Hmf)]
         lam = [np.arccosh(np.exp(hi * U / 2)) for hi in h]
         fields = all_fields(model.nlayers, self.N)
         out = []

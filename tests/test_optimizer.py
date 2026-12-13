@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import scipy.optimize
 import jax.numpy as jnp
 from quantax_extension import vafqmc as vaq
@@ -13,8 +14,9 @@ def test_reweighted_mean():
     assert np.isclose(est.sign, 0.5) and est.error > 0
 
 
-def test_chunked_evaluation_matches():
-    state = vaq.AFState(build("det_mixing"))
+@pytest.mark.parametrize("per_slice", [False, True])
+def test_chunked_evaluation_matches(per_slice):
+    state = vaq.AFState(build("det_mixing", per_slice=per_slice))
     chunked = vaq.AFState(state.model, max_parallel=(8, 4))
     _, x, _, _ = exact(state.model)
     x = x[:64]
