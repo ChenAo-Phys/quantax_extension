@@ -31,6 +31,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 import fermix
+from ..fermion_mf.wick import contraction_matrix
 from .hamiltonian import check_lattice
 from .linalg import lowest_eigvecs, _mH, _mT
 from .meanfield import MFHamiltonian
@@ -142,7 +143,8 @@ class Backend:
         The mixed contractions
         :math:`C_{ab} = \langle \phi_L | \Psi_a \Psi_b | \phi_R \rangle / \langle \phi_L | \phi_R \rangle`
         with :math:`\Psi = (c_1, ..., c_M, c_1^\dagger, ..., c_M^\dagger)`, as an
-        array of shape ``(..., 2M, 2M)``. The arguments are tuples over the blocks.
+        array of shape ``(..., 2M, 2M)`` in the convention of
+        `quantax_extension.fermion_mf.wick`. The arguments are tuples over the blocks.
         """
         raise NotImplementedError
 
@@ -164,20 +166,6 @@ def _block_diag(A: jax.Array, B: jax.Array) -> jax.Array:
     zb = jnp.zeros(B.shape[:-1] + (A.shape[-1],), B.dtype)
     top = jnp.concatenate([A, za], axis=-1)
     return jnp.concatenate([top, jnp.concatenate([zb, B], axis=-1)], axis=-2)
-
-
-def _normal_contraction(G: jax.Array) -> jax.Array:
-    """C of a number-conserving state with <c_a^+ c_b> = G_ba."""
-    n = G.shape[-1]
-    zeros = jnp.zeros_like(G)
-    eye = jnp.eye(n, dtype=G.dtype)
-    return jnp.concatenate(
-        [
-            jnp.concatenate([zeros, eye - G], axis=-1),
-            jnp.concatenate([_mT(G), zeros], axis=-1),
-        ],
-        axis=-2,
-    )
 
 
 class DetBackend(Backend):
@@ -229,9 +217,10 @@ class DetBackend(Backend):
         return (h[:N, :N], h[N:, N:])
 
     def contraction(self, phiL, phiR, Oinv):
+        # G_ba = <c_a^+ c_b>, the transpose of the density matrix rho
         G = [R @ X @ _mH(L) for L, R, X in zip(phiL, phiR, Oinv)]
         G = _block_diag(*G) if self.spin_blocks else G[0]
-        return _normal_contraction(G)
+        return contraction_matrix(G, transposed=True)
 
 
 class NambuBackend(Backend):
@@ -283,8 +272,9 @@ class NambuBackend(Backend):
         return (jnp.block([[h[:N, :N], D], [_mH(D), -_mT(h[N:, N:])]]),)
 
     def contraction(self, phiL, phiR, Oinv):
+        # the contractions of the Nambu modes a, without pairing in this basis
         G = phiR[0] @ Oinv[0] @ _mH(phiL[0])
-        C = _normal_contraction(G)
+        C = contraction_matrix(G, transposed=True)
         return C[..., self._perm, :][..., :, self._perm]
 
 

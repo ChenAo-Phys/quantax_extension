@@ -12,126 +12,17 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable
 from jax.typing import ArrayLike
 from pathlib import Path
-import copy
 import jax
 import jax.numpy as jnp
 import jax.flatten_util as jfu
 import equinox as eqx
 from quantax.state import Variational
 from quantax.model import GeneralDet, GeneralPf, SingletPair
-from quantax.global_defs import get_sites
 from .model import RestrictedDet, UnrestrictedDet
+from .wick import WickTerms, contraction_matrix, wick_expectation, wick_terms
 
 if TYPE_CHECKING:
-    from quantax.operator import Operator, OpTermJAX
-
-
-@eqx.filter_jit
-def _reformat_fermion_op(
-    jax_op_list: list[tuple[dict[str, Any], tuple[OpTermJAX, ...]]],
-) -> list[tuple[dict[str, Any], tuple[OpTermJAX, ...]]]:
-    jax_op_list = copy.deepcopy(jax_op_list)
-
-    for update_mode, op_terms in jax_op_list:
-        for op_term in op_terms:
-            new_opstr = ""
-            new_indices = []
-            for op, idx in zip(op_term.opstr, op_term.indices.T):
-                if op == "I":
-                    continue
-                elif op == "n":
-                    new_opstr += "+-"
-                    new_indices.append(idx)
-                    new_indices.append(idx)
-                elif op == "z":
-                    # z = n - 1/2 isn't a single string; odd length would read it as 0
-                    raise NotImplementedError(
-                        "Mean-field expectation of the fermion operator 'z' is not "
-                        "implemented, use 'n' and an identity term 'I' instead."
-                    )
-                else:
-                    new_opstr += op
-                    new_indices.append(idx)
-            op_term.opstr = new_opstr
-            # an identity-only term keeps empty (nterms, 0) indices
-            if new_indices:
-                op_term.indices = jnp.stack(new_indices, axis=1)
-            else:
-                op_term.indices = op_term.indices[:, :0]
-
-    return jax_op_list
-
-
-@eqx.filter_jit
-def _reformat_spin_op(
-    jax_op_list: list[tuple[dict[str, Any], tuple[OpTermJAX, ...]]],
-) -> list[tuple[dict[str, Any], tuple[OpTermJAX, ...]]]:
-    jax_op_list = copy.deepcopy(jax_op_list)
-    N = get_sites().Nsites
-
-    for update_mode, op_terms in jax_op_list:
-        for op_term in op_terms:
-            new_opstr = ""
-            new_J = op_term.strength
-            new_indices = []
-            for op, idx in zip(op_term.opstr, op_term.indices.T):
-                if op == "I":
-                    continue
-                elif op == "+":
-                    new_opstr += "+-"
-                    new_indices.append(idx)
-                    new_indices.append(idx + N)
-                elif op == "-":
-                    new_opstr += "+-"
-                    new_indices.append(idx + N)
-                    new_indices.append(idx)
-                elif op == "z":
-                    new_opstr += "+-"
-                    new_J = jnp.concatenate([new_J / 2, -new_J / 2])
-                    idx = idx[:, None]
-                    new_indices.append(jnp.block([[idx, idx], [idx + N, idx + N]]))
-                elif op == "x":
-                    new_opstr += "+-"
-                    new_J = jnp.concatenate([new_J / 2, new_J / 2])
-                    idx = idx[:, None]
-                    new_indices.append(jnp.block([[idx, idx + N], [idx + N, idx]]))
-                elif op == "y":
-                    new_opstr += "+-"
-                    new_J = jnp.concatenate([-1j * new_J / 2, 1j * new_J / 2])
-                    idx = idx[:, None]
-                    new_indices.append(jnp.block([[idx, idx + N], [idx + N, idx]]))
-                else:
-                    raise NotImplementedError(
-                        f"Mean-field expectation of the spin operator '{op}' is not "
-                        "implemented."
-                    )
-
-            n_terms = op_term.indices.shape[0]
-            expanded_idx = jnp.empty((n_terms, 0), dtype=op_term.indices.dtype)
-            for idx in new_indices:
-                reps = expanded_idx.shape[0] // n_terms
-                if idx.ndim == 1:
-                    idx = jnp.tile(idx[:, None], (reps, 1))
-                else:
-                    expanded_idx = jnp.tile(expanded_idx, (2, 1))
-                    idx = jnp.tile(idx.reshape(2, -1, 2), (1, reps, 1)).reshape(-1, 2)
-                expanded_idx = jnp.concatenate([expanded_idx, idx], axis=1)
-
-            op_term.opstr = new_opstr
-            op_term.strength = new_J
-            op_term.indices = expanded_idx
-
-    return jax_op_list
-
-
-def _get_op_list(operator: Operator | list) -> list:
-    if isinstance(operator, list):
-        return operator
-
-    if get_sites().is_fermion:
-        return _reformat_fermion_op(operator.jax_op_list)
-    else:
-        return _reformat_spin_op(operator.jax_op_list)
+    from quantax.operator import Operator
 
 
 class MeanFieldFermionState(Variational):
@@ -148,7 +39,9 @@ class MeanFieldFermionState(Variational):
         super().__init__(model, param_file, max_parallel=max_parallel, use_ref=use_ref)
         self._energy = None
 
-        loss_model = lambda model, op: self._expectation_from_model(model, op).real
+        def loss_model(model, terms):
+            return self._expectation_from_model(model, terms).real
+
         self._val_grad_model = eqx.filter_jit(eqx.filter_value_and_grad(loss_model))
 
     def _check_model(self, model: Any) -> eqx.Module:
@@ -191,9 +84,7 @@ class MeanFieldFermionState(Variational):
             The operator to compute the expectation value of. It should be an instance of
             `~quantax.operator.Operator`.
         """
-
-        jax_op_list = _get_op_list(operator)
-        return self._expectation_from_model(self.model, jax_op_list)
+        return self._expectation_from_model(self.model, wick_terms(operator))
 
     def get_loss_fn(self, hamiltonian: Operator) -> Callable:
         """
@@ -202,90 +93,43 @@ class MeanFieldFermionState(Variational):
         :param hamiltonian:
             The Hamiltonian to compute the gradient of.
         """
-        jax_op_list = _get_op_list(hamiltonian)
+        terms = wick_terms(hamiltonian)
         params, static = eqx.partition(self.model, eqx.is_inexact_array)
 
         def loss_fn(params, *args):
             model = eqx.combine(params, static)
-            return self._expectation_from_model(model, jax_op_list).real
+            return self._expectation_from_model(model, terms).real
 
         return jax.jit(loss_fn)
 
     @classmethod
     def _expectation_from_model(
-        cls, model: Any, jax_op_list: list[tuple[dict[str, Any], tuple[OpTermJAX, ...]]]
+        cls, model: Any, terms: tuple[WickTerms, ...]
     ) -> jax.Array:
         """
-        Compute the expectation value of an operator from the mean-field model.
+        Compute the expectation value of an operator, given as the strings of
+        `~quantax_extension.fermion_mf.wick_terms`, from the mean-field model.
         """
         rho = cls.rho_from_model(model)
-        return cls._expectation_from_rho(rho, jax_op_list)
+        return cls._expectation_from_rho(rho, terms)
 
     @classmethod
     @eqx.filter_jit
     def _expectation_from_rho(
         cls,
-        rho0: jax.Array | tuple[jax.Array, jax.Array],
-        jax_op_list: list[tuple[dict[str, Any], tuple[OpTermJAX, ...]]],
+        rho: jax.Array | tuple[jax.Array, jax.Array],
+        terms: tuple[WickTerms, ...],
     ) -> jax.Array:
         """
         Compute the expectation value of an operator from the one-body density matrix.
+        The arrays of ``terms`` are traced, so operators with the same numbers of
+        strings share one compiled function.
         """
-        is_paired = isinstance(rho0, tuple)
-        if is_paired:
-            rho, kappa = rho0
-            kappa_ = -kappa.conj()
+        if isinstance(rho, tuple):
+            C = contraction_matrix(*rho)
         else:
-            rho = rho0
-        I = jnp.eye(get_sites().Nfmodes, dtype=rho.dtype)
-        rho_ = I - rho.T
-
-        def get_contract(opstr, index_array):
-            if len(opstr) % 2 == 1:
-                return 0.0
-
-            if len(opstr) == 2:
-                idx0 = index_array[:, 0]
-                idx1 = index_array[:, 1]
-                if opstr == "+-":
-                    return rho[idx0, idx1]
-                elif opstr == "-+":
-                    return rho_[idx0, idx1]
-                elif opstr == "++":
-                    return kappa[idx0, idx1] if is_paired else 0.0  # type: ignore
-                elif opstr == "--":
-                    return kappa_[idx0, idx1] if is_paired else 0.0  # type: ignore
-                else:
-                    raise NotImplementedError
-
-            output = 0.0
-            for i, c in enumerate(opstr[1:]):
-                i += 1
-                current_op = opstr[0] + c
-                current_idx = index_array[:, [0, i]]
-                current_contract = get_contract(current_op, current_idx)
-
-                remain_op = opstr[1:i] + opstr[i + 1 :]
-                idx = list(range(1, i)) + list(range(i + 1, len(opstr)))
-                remain_idx = index_array[:, idx]
-                remain_contract = get_contract(remain_op, remain_idx)
-                sign = 1 if i % 2 == 1 else -1
-                output += sign * current_contract * remain_contract
-
-            return output
-
-        output = jnp.array(0.0, rho.dtype)
-        for update_mode, op_terms in jax_op_list:
-            for op_term in op_terms:
-                if op_term.opstr == "":
-                    # identity-only term, <I> = 1 in the normalized state
-                    output += jnp.sum(op_term.strength)
-                    continue
-                output += jnp.sum(
-                    op_term.strength * get_contract(op_term.opstr, op_term.indices)
-                )
-
-        return output
+            C = contraction_matrix(rho)
+        return wick_expectation(C, terms)
 
     def get_step(self, hamiltonian: Operator) -> jax.Array:
         """Get the gradient of the energy with respect to the mean-field parameters.
@@ -293,8 +137,8 @@ class MeanFieldFermionState(Variational):
         :param hamiltonian:
             The Hamiltonian to compute the gradient of.
         """
-        jax_op_list = _get_op_list(hamiltonian)
-        self._energy, g = self._val_grad_model(self.model, jax_op_list)
+        terms = wick_terms(hamiltonian)
+        self._energy, g = self._val_grad_model(self.model, terms)
         g, _ = jfu.ravel_pytree(g)
         return g.conj()
 

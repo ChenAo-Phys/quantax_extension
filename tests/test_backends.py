@@ -111,12 +111,15 @@ def test_wick_observables(case):
     state = vaq.AFState(model)
     fock, x, W, e = exact(model)
     N = fock.N
+    hop01, hop10 = create_u(0) @ annihilate_u(1), create_u(1) @ annihilate_u(0)
     ops = {
         "density": number_u(0) + number_d(1),
         "spin flip": create_u(0) @ annihilate_d(1) + create_d(2) @ annihilate_u(0),
         "pair": create_u(0) @ create_d(1) + annihilate_d(1) @ annihilate_u(0),
         "nn": (number_u(0) + number_d(0)) @ (number_u(2) + number_d(2)),
         "szsz": (number_u(0) - number_d(0)) @ (number_u(1) - number_d(1)),
+        # complex coefficients give complex estimators, also for real parameters
+        "current": 1j * (hop01 - hop10),
     }
     c, cd = fock.c, fock.cd
     dense = {
@@ -125,6 +128,7 @@ def test_wick_observables(case):
         "pair": cd[0] @ cd[N + 1] + c[N + 1] @ c[0],
         "nn": (fock.n[0] + fock.n[N]) @ (fock.n[2] + fock.n[N + 2]),
         "szsz": (fock.n[0] - fock.n[N]) @ (fock.n[1] - fock.n[N + 1]),
+        "current": 1j * (cd[0] @ c[1] - cd[1] @ c[0]),
     }
     from _cases import reference_vector
 

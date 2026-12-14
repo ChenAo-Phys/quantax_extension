@@ -16,9 +16,9 @@ from quantax.utils import (
     to_distributed_array,
     to_replicated_array,
 )
+from ..fermion_mf.wick import wick_expectation, wick_terms
 from .model import VAFQMC, Shared, measure, overlap, log_scalar
 from .utils import Static
-from .wick import wick_expectation, wick_terms
 
 
 def _add(terms: Iterable[jax.Array]) -> jax.Array:

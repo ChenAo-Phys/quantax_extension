@@ -6,12 +6,12 @@ import jax.numpy as jnp
 from jax.typing import DTypeLike
 import equinox as eqx
 from quantax.operator import Operator
+from ..fermion_mf.wick import WickTerms, wick_expectation
 from .backend import Backend, make_backend
-from .hamiltonian import HubbardTerms, check_lattice, parse_hubbard
+from .hamiltonian import HubbardTerms, check_lattice, hubbard_wick_terms, parse_hubbard
 from .linalg import expm_hermitian, slogdet_inv, _mH
 from .meanfield import MFHamiltonian, MFTerm, mean_field
 from .utils import Static, require_x64
-from .wick import WickTerms, hubbard_wick_terms, wick_expectation
 
 
 class Shared(NamedTuple):

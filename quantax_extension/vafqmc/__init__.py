@@ -14,7 +14,7 @@ from .meanfield import (
     site_field_terms,
 )
 from .backend import Backend, DetBackend, NambuBackend, HFBBackend, make_backend
-from .wick import WickTerms, wick_terms, wick_expectation
+from ..fermion_mf.wick import WickTerms, wick_terms, wick_expectation
 from .model import VAFQMC, Shared, propagate, measure
 from .state import AFState
 from .sampler import AFSampler, AFSamples

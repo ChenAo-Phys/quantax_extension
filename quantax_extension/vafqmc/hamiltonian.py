@@ -4,6 +4,7 @@ import numpy as np
 from quantax.global_defs import PARTICLE_TYPE, get_sites
 from quantax.operator import Operator
 from quantax.sites import Lattice
+from ..fermion_mf.wick import WickTerms
 
 
 def check_lattice() -> Lattice:
@@ -110,3 +111,18 @@ def parse_hubbard(hamiltonian: Operator) -> HubbardTerms:
             f"got U in [{U.min()}, {U.max()}]."
         )
     return HubbardTerms(K, U, const)
+
+
+def hubbard_wick_terms(K: np.ndarray, U: np.ndarray) -> tuple[WickTerms, ...]:
+    r"""
+    The Wick strings of
+    :math:`\sum_{ab} K_{ab} c_a^\dagger c_b + \sum_i U_i n_{i\uparrow} n_{i\downarrow}`,
+    to be contracted by `~quantax_extension.fermion_mf.wick_expectation`.
+    """
+    M = K.shape[0]
+    N = M // 2
+    a, b = np.nonzero(K)
+    hop = WickTerms(K[a, b], np.stack([M + a, b], axis=1).astype(np.int32))
+    i = np.arange(N)
+    idx = np.stack([M + i, i, M + N + i, N + i], axis=1).astype(np.int32)
+    return (hop, WickTerms(np.asarray(U, dtype=np.float64), idx))
