@@ -33,7 +33,7 @@ import jax.numpy as jnp
 import fermix
 from ..fermion_mf.wick import contraction_matrix
 from .hamiltonian import check_lattice
-from .linalg import lowest_eigvecs, _mH, _mT
+from .linalg import eigh, lowest_eigvecs, _mH, _mT
 from .meanfield import MFHamiltonian
 
 
@@ -100,7 +100,7 @@ class Backend:
         """The gap between the occupied and empty levels of the reference state."""
         gaps = []
         for G, n in zip(G0, self.noccs):
-            w = jnp.linalg.eigvalsh(G)
+            w = eigh(G)[0]
             gaps.append(w[n] - w[n - 1])
         return jnp.min(jnp.stack(gaps))
 

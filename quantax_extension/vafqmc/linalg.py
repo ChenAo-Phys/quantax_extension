@@ -3,6 +3,8 @@ Linear algebra kernels of VAFQMC.
 
 - `slogdet_inv`: sign, log|det| and inverse from a single LU factorisation, by
   ``fermix.slogdet(..., return_inv=True)``.
+- `eigh`: ``jnp.linalg.eigh`` with a second solver for the rare matrices on which
+  cuSOLVER fails.
 - `lowest_eigvecs`, `expm_hermitian`: functions of a Hermitian matrix with derivative
   rules that stay finite for degenerate spectra, unlike the derivative of
   ``jnp.linalg.eigh`` which divides by all eigenvalue differences.
@@ -13,6 +15,7 @@ import functools
 import warnings
 import jax
 import jax.numpy as jnp
+from jax.lax.linalg import EighImplementation
 import fermix
 from fermix import FermixFallbackWarning
 
@@ -49,18 +52,66 @@ def slogdet_inv(A: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
     return sign.reshape(batch), logabs.reshape(batch), inv.reshape(*batch, n, n)
 
 
+# ------------------------------------------------------------- eigendecomposition
+def _eigh_default(H: jax.Array) -> tuple[jax.Array, jax.Array]:
+    w, V = jnp.linalg.eigh(H)
+    return w, V
+
+
+def _eigh_jacobi(H: jax.Array) -> tuple[jax.Array, jax.Array]:
+    V, w = jax.lax.linalg.eigh(H, implementation=EighImplementation.JACOBI)
+    return w, V
+
+
+def _with_fallback(primary, fallback):
+    """``primary``, or ``fallback`` if any eigenvalue of the batch is not finite."""
+
+    @jax.custom_batching.custom_vmap
+    def f(H):
+        w, V = primary(H)
+        # JAX fills the output of a decomposition with a nonzero cuSOLVER info with NaN
+        ok = jnp.all(jnp.isfinite(w))
+        return jax.lax.cond(ok, lambda _: (w, V), fallback, H)
+
+    @f.def_vmap
+    def f_vmap(axis_size, in_batched, H):
+        # One check for the whole batch. Under a plain vmap the batched predicate
+        # would turn the cond into a select, which runs the fallback every time.
+        return f(H), (True, True)
+
+    return f
+
+
+_eigh_cuda = _with_fallback(_eigh_default, _eigh_jacobi)
+
+
+def eigh(H: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """
+    ``jnp.linalg.eigh`` of Hermitian matrices of shape ``(..., D, D)``, which returns
+    ``(w, V)`` with ascending eigenvalues ``w``.
+
+    On CUDA, the default solver (cuSOLVER ``syevd``) fails on rare matrices and JAX
+    then returns all NaN, e.g. for one 256 x 256 reference generator of the 16x16
+    stripe, deterministically on A100 but not on GH200. A batch with a failed
+    decomposition is then decomposed again by Jacobi rotations (cuSOLVER
+    ``syevj``). A matrix with non-finite entries still gives NaN. Other platforms
+    call ``jnp.linalg.eigh`` directly.
+    """
+    return jax.lax.platform_dependent(H, cuda=_eigh_cuda, default=_eigh_default)
+
+
 # ------------------------------------------------------------- invariant subspaces
 @functools.lru_cache(maxsize=None)
 def _lowest_fn(k: int):
     @jax.custom_jvp
     def f(H):
-        _, V = jnp.linalg.eigh(H)
+        _, V = eigh(H)
         return V[:, :k]
 
     @f.defjvp
     def f_jvp(primals, tangents):
         (H,), (dH,) = primals, tangents
-        w, V = jnp.linalg.eigh(H)
+        w, V = eigh(H)
         Vo, Vv = V[:, :k], V[:, k:]
         # first-order perturbation theory between occupied and empty levels only.
         # Rotations inside the occupied space are a gauge of the subspace and are
@@ -88,7 +139,7 @@ def lowest_eigvecs(H: jax.Array, k: int) -> jax.Array:
 
 def spectral_gap(H: jax.Array, k: int) -> jax.Array:
     """The gap between the levels ``k - 1`` and ``k`` of the Hermitian matrix ``H``."""
-    w = jnp.linalg.eigvalsh(H)
+    w = eigh(H)[0]
     return w[k] - w[k - 1]
 
 
@@ -100,7 +151,7 @@ def _sinhc(x: jax.Array) -> jax.Array:
 
 
 def _expm_parts(H: jax.Array, ts: jax.Array):
-    w, V = jnp.linalg.eigh(H)
+    w, V = eigh(H)
     f = jnp.exp(-ts[:, None] * w[None, :])
     out = jnp.einsum("ik,tk,jk->tij", V, f, V.conj())
     return w, V, f, out

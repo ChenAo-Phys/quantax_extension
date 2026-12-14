@@ -68,3 +68,43 @@ def test_expm_hermitian_degenerate():
     w = jax.random.normal(jax.random.key(5), out.shape)
     gH, gt = jax.grad(lambda H, ts: jnp.sum(expm_hermitian(H, ts) * w), (0, 1))(H, ts)
     assert jnp.isclose(jnp.sum(gH * dH) + jnp.sum(gt * dts), jnp.sum(dout * w))
+
+
+def test_eigh_fallback():
+    """A failed decomposition (all NaN, as JAX marks a cuSOLVER error) is redone by
+    the fallback solver, and under vmap once for the whole batch."""
+    from quantax_extension.vafqmc.linalg import _with_fallback, _eigh_default
+
+    H = jnp.stack([_degenerate_hermitian(jax.random.key(i)) for i in range(3)])
+    H = H.at[1].add(jnp.eye(H.shape[-1]))  # the matrix with trace > 4 fails
+
+    def flaky(H):
+        w, V = _eigh_default(H)
+        bad = jnp.trace(H, axis1=-2, axis2=-1) > 4
+        w = jnp.where(bad[..., None], jnp.nan, w)
+        return w, jnp.where(bad[..., None, None], jnp.nan, V)
+
+    traced = []
+
+    def fallback(H):
+        traced.append(H.shape)
+        return _eigh_default(H)
+
+    f = _with_fallback(flaky, fallback)
+    w0 = jnp.linalg.eigvalsh(H)
+
+    def check(wV, H):
+        w, V = wV
+        assert jnp.allclose(w, jnp.linalg.eigvalsh(H))
+        assert jnp.allclose(H @ V, V * w[..., None, :])
+
+    check(jax.jit(f)(H[0]), H[0])
+    check(jax.jit(f)(H[1]), H[1])
+    traced.clear()
+    check(jax.jit(jax.vmap(f))(H), H)
+    # the fallback is traced for the whole batch, inside a cond (not a select)
+    assert traced == [H.shape]
+    assert "cond" in str(jax.make_jaxpr(jax.vmap(f))(H))
+    # nested vmap
+    w, V = jax.vmap(jax.vmap(f))(jnp.stack([H, H[::-1]]))
+    assert jnp.allclose(w, jnp.stack([w0, w0[::-1]]))
