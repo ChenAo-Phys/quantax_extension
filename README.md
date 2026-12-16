@@ -174,7 +174,7 @@ for it in range(100):
 - The energy of every twist is its own ratio estimate, `vaq.reweighted_mean(sign, eloc, ntwist)`, with a bias of the order of the inverse number of chains of the twist. Use enough chains per twist; 2 is the minimum.
 - `state.twist = new_twists` changes the twists without recompiling, e.g. to draw new random twists. The shape has to stay the same. The chains continue from the fields of the old twists, so sweep a few times before the next samples, e.g. `sampler.sweep(5)`.
 - With several devices, the number of twists has to be a multiple of the number of devices.
-- For the gradient, the derivatives of the reference states and propagators of `max_parallel / chains per twist` twists are held at a time, each of them `nparams` times the size of the propagators. Set `max_parallel` for large lattices: without it, all twists of a device are handled at once.
+- The gradient differentiates the propagators of every twist, so its time grows with the number of twists times the number of projector parameters: on the 16x16 stripe with 2048 chains on an A100, 2.3 s for one twist and 5.4 s for 64. These derivatives are held for `max_parallel / chains per twist` twists at a time, each the number of projector parameters times the size of the propagators. Set `max_parallel` for large lattices: without it, all twists of a device are handled at once.
 - A twist along an axis needs unique nearest neighbors along it: it is not defined for an axis of 2 cells. Angles along open axes have to be 0.
 
 ### Examples

@@ -503,23 +503,42 @@ class VAFQMC(eqx.Module):
 
         return self._over_twists(one)
 
-    def _one_body(self, twist: jax.Array | None, t: jax.Array):
-        """``(phi_in, props)`` of `Shared` for one twist and the steps ``t`` of the
-        one-body factors: the two diagonalisations of a parameter update."""
+    def _reference_state(self, twist: jax.Array | None) -> tuple[jax.Array, ...]:
+        """The reference state of one twist, one matrix ``(dim, nocc)`` per block.
+        It depends on the parameters of `reference` only."""
         backend = self.backend
         G0 = backend.generator(*self._matrices(self.reference, twist))
-        phi0 = backend.reference(G0)
+        return backend.reference(G0)
+
+    def _propagators(
+        self, twist: jax.Array | None, t: jax.Array
+    ) -> tuple[jax.Array, ...]:
+        """The propagators of all one-body factors of one twist for the steps
+        ``t``, in the order of application: one array ``(nslices + 1, dim, dim)``
+        per block. They depend on the parameters of `projector` and on the steps,
+        not on the parameters of `reference`."""
+        backend = self.backend
         # in the order of application: t_{n+1}, h_n, t_n, ..., h_1, t_1
         proj_h, proj_delta = self._matrices(self.projector, twist)
         if self.per_slice:
             G = jax.vmap(backend.generator)(proj_h[::-1], _flip(proj_delta))
             expm = jax.vmap(lambda Gi, ti: expm_hermitian(Gi, ti[None])[0])
-            props = tuple(expm(Gb, t[::-1]) for Gb in G)
-        else:
-            G = backend.generator(proj_h, proj_delta)
-            props = tuple(expm_hermitian(Gb, t[::-1]) for Gb in G)
+            return tuple(expm(Gb, t[::-1]) for Gb in G)
+        G = backend.generator(proj_h, proj_delta)
+        return tuple(expm_hermitian(Gb, t[::-1]) for Gb in G)
+
+    @staticmethod
+    def _compose(phi0: tuple[jax.Array, ...], props: tuple[jax.Array, ...]):
+        """``(phi_in, props)`` of `Shared` from the reference state and the
+        propagators of all one-body factors: the factor applied first is absorbed
+        in the state. The result is linear in either argument."""
         phi_in = tuple(P[0] @ phi for P, phi in zip(props, phi0))
         return phi_in, tuple(P[1:] for P in props)
+
+    def _one_body(self, twist: jax.Array | None, t: jax.Array):
+        """``(phi_in, props)`` of `Shared` for one twist and the steps ``t`` of the
+        one-body factors: the two diagonalisations of a parameter update."""
+        return self._compose(self._reference_state(twist), self._propagators(twist, t))
 
     def prepare(self, members: jax.Array | None = None) -> Shared:
         """
@@ -534,7 +553,10 @@ class VAFQMC(eqx.Module):
         With ``per_slice``, every leaf of `Shared` depends on the parameters of at
         most one one-body factor: ``phi_in`` on :math:`\\alpha_{n+1}` and
         ``props[..., l, :, :]`` on :math:`\\alpha_{n-l}`.
-        `~quantax_extension.vafqmc.AFState.jacobian` relies on this.
+        `~quantax_extension.vafqmc.AFState.jacobian` relies on this, and on the
+        two parts that `Shared` is composed of: the reference state, which
+        depends on the parameters of `reference` only, and the propagators, which
+        don't depend on them.
 
         :param members:
             For a batch of twists, the index of one twist, or the indices of

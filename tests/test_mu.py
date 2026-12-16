@@ -311,14 +311,16 @@ def test_changing_mu_does_not_recompile(case, monkeypatch):
     """An optimization with a new chemical potential at every step, as when the
     density is tuned, traces and compiles its functions once: with the leaf of the
     constructor, before `AFState.mu` is set for the first time."""
+    # the propagators are computed in the trace of `AFState.prepare`, which the
+    # sweeps and the measurements take, and in the one of the Jacobian
     traced = []
-    prepare = vaq.VAFQMC.prepare
+    propagators = vaq.VAFQMC._propagators
 
-    def counting_prepare(self, *args):
+    def counting_propagators(self, *args):
         traced.append(isinstance(self.mu, Tracer))
-        return prepare(self, *args)
+        return propagators(self, *args)
 
-    monkeypatch.setattr(vaq.VAFQMC, "prepare", counting_prepare)
+    monkeypatch.setattr(vaq.VAFQMC, "_propagators", counting_propagators)
     log = _CompileLog()
     logger = logging.getLogger("jax")
     logger.addHandler(log)
@@ -338,7 +340,7 @@ def test_changing_mu_does_not_recompile(case, monkeypatch):
             results = [step()]
             assert kernels() == KERNELS  # each of them once
             ntraces = len(traced)
-            assert ntraces > 0
+            assert ntraces >= 2  # `prepare` and the Jacobian
             results += [step(mu) for mu in (1.5, 2.5, 0.5, 2.0)]
             assert kernels() == KERNELS, log.compiled
             assert len(traced) == ntraces

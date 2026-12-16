@@ -546,49 +546,97 @@ class AFState:
     def _jacobian_context(self, model: VAFQMC, member, shared: Shared | None):
         """The field-independent part of the ansatz with its derivatives, for the
         model or for one twist of a batch of twists. It doesn't take `Shared` of
-        `prepare`: the states and their derivatives have to come from the same
-        diagonalisation, which fixes the basis of degenerate levels."""
+        `prepare`: the reference state and its derivative have to come from the
+        same diagonalisation, which fixes the basis of degenerate levels.
+
+        `Shared` is composed of two parts that are differentiated on their own.
+        The reference state depends on the parameters of the reference only, and
+        the propagators, by far the larger part, don't depend on them: their
+        derivative with respect to all parameters at once would be half zeros,
+        computed and contracted like the rest."""
+        twist = model.twist
+        if member is not None and twist is not None:
+            twist = twist[member]
         params, static = self.partition(model)
+        none = jax.tree.map(lambda _: False, params)
+        # the parameters this function knows the place of
+        known = lambda m: (m.reference.alpha, m.projector.alpha, m.trotter)
+        others = eqx.filter(params, eqx.tree_at(known, none, (True,) * 3), inverse=True)
+        if jax.tree.leaves(others):
+            raise NotImplementedError(
+                "The model has parameters besides those of the reference, of the "
+                "projector and of the Trotter steps."
+            )
+        spec = eqx.tree_at(lambda m: m.reference.alpha, none, True)
+        ref_params, params = eqx.partition(params, spec)
         if model.per_slice:
             # The parameters alpha_i of the one-body factors are split from the
             # others. Every leaf of `Shared` depends on one alpha_i at most (see
             # `VAFQMC.prepare`), so shifting all of them by the same c gives the
             # derivatives with respect to every alpha_i in one Jacobian (a
             # colouring of the block-diagonal Jacobian).
-            spec = jax.tree.map(lambda _: False, params)
-            spec = eqx.tree_at(lambda m: m.projector.alpha, spec, True)
+            spec = eqx.tree_at(lambda m: m.projector.alpha, none, True)
             sliced, params = eqx.partition(params, spec)
             c0 = jnp.zeros(model.projector.nparams, self._dtype)
         else:
             sliced, c0 = None, jnp.zeros(0, self._dtype)
+        flat_ref, unravel_ref = jfu.ravel_pytree(ref_params)
         flat, unravel = jfu.ravel_pytree(params)
-
         nflat = flat.size
+        # the parameters outside the reference and the slices, then the shift
+        z0 = jnp.concatenate([flat, c0])
+        compose = model._compose
 
-        def prepare(z: jax.Array) -> tuple[Shared, Shared]:
-            # z holds the parameters outside the slices, then the common shift
-            trees = [unravel(z[:nflat]), static]
+        def rebuild(zr: jax.Array, z: jax.Array) -> VAFQMC:
+            trees = [unravel_ref(zr), unravel(z[:nflat]), static]
             if sliced is not None:
                 trees.append(jax.tree.map(lambda a: a + z[nflat:], sliced))
-            out = eqx.combine(*trees).prepare(member)._replace(chart=None)
-            return out, out
+            return eqx.combine(*trees)
 
-        # The field-independent part and its derivative, shared by all samples,
-        # from one evaluation.
-        z0 = jnp.concatenate([flat, c0])
-        Jz, shared = jax.jacfwd(prepare, has_aux=True)(z0)
-        J = jax.tree.map(lambda j: j[..., :nflat], Jz)
-        Jc = None
-        if sliced is not None:
-            Jc = jax.tree.map(lambda j: j[..., nflat:], Jz)
+        def reference(zr: jax.Array):
+            phi0 = rebuild(zr, z0)._reference_state(twist)
+            return phi0, phi0
 
-        def assemble(d_other: jax.Array, d_sliced: jax.Array | None) -> jax.Array:
-            if d_sliced is None:
-                return d_other
-            tree = jax.vmap(unravel)(d_other)
-            tree_s = eqx.tree_at(lambda m: m.projector.alpha, sliced, d_sliced)
-            # in the order of `get_params_flatten`
-            return jax.vmap(lambda t: jfu.ravel_pytree(t)[0])(eqx.combine(tree, tree_s))
+        # the reference state with its derivative, from one diagonalisation
+        dphi0 = None
+        if flat_ref.size > 0:
+            dphi0, phi0 = jax.jacfwd(reference, has_aux=True)(flat_ref)
+        else:
+            phi0 = reference(flat_ref)[0]
+
+        def projector(z: jax.Array):
+            # composed with the reference state above, which doesn't depend on z
+            new = rebuild(flat_ref, z)
+            props = new._propagators(twist, new.steps()[1])
+            out = Shared(*compose(phi0, props), new.couplings())
+            return out, (out, props)
+
+        J = Jc = None
+        if z0.size > 0:
+            Jz, (shared, props) = jax.jacfwd(projector, has_aux=True)(z0)
+            if nflat > 0:
+                J = jax.tree.map(lambda j: j[..., :nflat], Jz)
+            if sliced is not None:
+                Jc = jax.tree.map(lambda j: j[..., nflat:], Jz)
+        else:
+            shared, props = projector(z0)[1]
+
+        Jref = None
+        if dphi0 is not None:
+            # `compose` is linear in the reference state: it maps its derivative,
+            # with the parameters along the last axis, to that of `phi_in`
+            to_phi_in = lambda d: compose(d, props)[0]
+            Jref = jax.vmap(to_phi_in, in_axes=-1, out_axes=-1)(dphi0)
+
+        def assemble(d_ref, d_other, d_sliced) -> jax.Array:
+            def one(dr, do, ds):
+                trees = [unravel_ref(dr), unravel(do)]
+                if ds is not None:
+                    trees.append(eqx.tree_at(lambda m: m.projector.alpha, sliced, ds))
+                # in the order of `get_params_flatten`
+                return jfu.ravel_pytree(eqx.combine(*trees))[0]
+
+            return jax.vmap(one)(d_ref, d_other, d_sliced)
 
         def flat_product(c: jax.Array, j: jax.Array) -> jax.Array:
             # The derivative of a real function with respect to real parameters
@@ -609,12 +657,16 @@ class AFState:
         def contract(cot: Shared) -> jax.Array:
             """The derivatives with respect to all parameters from the cotangents
             of `Shared` of a batch of samples."""
-            out = _add(map(flat_product, jax.tree.leaves(cot), jax.tree.leaves(J)))
-            return assemble(out, None if Jc is None else contract_slices(cot, Jc))
+            nb = cot.lam.shape[0]
+            d_ref = d_other = jnp.zeros((nb, 0), self._dtype)
+            if Jref is not None:
+                d_ref = _add(map(flat_product, cot.phi_in, Jref))
+            if J is not None:
+                leaves = zip(jax.tree.leaves(cot), jax.tree.leaves(J))
+                d_other = _add(flat_product(c, j) for c, j in leaves)
+            d_sliced = None if Jc is None else contract_slices(cot, Jc)
+            return assemble(d_ref, d_other, d_sliced)
 
-        twist = model.twist
-        if member is not None and twist is not None:
-            twist = twist[member]
         return shared, model.energy_coefs(twist), contract
 
     def _jacobian_fn(self, model: VAFQMC, x: jax.Array, a: jax.Array, p):
