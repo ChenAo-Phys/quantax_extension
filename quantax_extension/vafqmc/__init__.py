@@ -1,6 +1,12 @@
 """Variational auxiliary-field quantum Monte Carlo on top of quantax."""
 
-from .hamiltonian import HubbardTerms, parse_hubbard, check_lattice
+from .hamiltonian import (
+    HubbardTerms,
+    parse_hubbard,
+    check_lattice,
+    site_cells,
+    twist_phases,
+)
 from .meanfield import (
     MFHamiltonian,
     MFTerm,

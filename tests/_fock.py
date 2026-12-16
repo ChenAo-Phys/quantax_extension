@@ -91,9 +91,9 @@ class FockRef:
         U = np.asarray(model.hubbard.U)
         h, t = (np.asarray(v) for v in model.steps())
         n = h.size
-        proj = model.projector
-        hs = np.asarray(proj.h()).reshape(-1, self.M, self.M)
-        ds = proj.delta()
+        # with the chemical potential of the model, if it has one
+        hs, ds = model.mf_matrices(model.projector)
+        hs = np.asarray(hs).reshape(-1, self.M, self.M)
         ds = [None] * len(hs) if ds is None else np.asarray(ds).reshape(hs.shape)
         Hmf = [self.quad(hk, dk) for hk, dk in zip(hs, ds)]
         if not model.per_slice:

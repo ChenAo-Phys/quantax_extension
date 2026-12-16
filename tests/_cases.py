@@ -14,10 +14,22 @@ def _mu_term(N, mu):
     return mu * sum((number_u(i) + number_d(i) for i in range(N)), start=0)
 
 
-def build(case: str, tau: float | None = None, per_slice: bool = False) -> vaq.VAFQMC:
+#: The chemical potential of the test cases with ``mu_input``.
+MU = {"det": 0.7, "det_doped": 0.7, "det_mixing": 0.7, "bcs": 2.0, "hfb": 2.0}
+
+
+def build(
+    case: str,
+    tau: float | None = None,
+    per_slice: bool = False,
+    mu_input: bool | float = False,
+) -> vaq.VAFQMC:
     """Build the lattice (a global of quantax) and the model of a test case. With
-    ``per_slice``, the one-body factors get distinct projector parameters."""
-    model = _build(case, tau, per_slice)
+    ``per_slice``, the one-body factors get distinct projector parameters. With
+    ``mu_input``, the chemical potential is the input ``mu`` of the model, with the
+    given value or ``MU[case]`` for ``True``: the ``bcs`` and ``hfb`` cases have
+    ``MU[case]`` in the operator otherwise, and the other cases have none."""
+    model = _build(case, tau, per_slice, mu_input)
     if per_slice:
         alpha = np.asarray(model.projector.alpha)
         alpha = alpha + 0.2 * np.random.default_rng(0).standard_normal(alpha.shape)
@@ -25,22 +37,25 @@ def build(case: str, tau: float | None = None, per_slice: bool = False) -> vaq.V
     return model
 
 
-def _build(case: str, tau: float | None, per_slice: bool) -> vaq.VAFQMC:
+def _build(
+    case: str, tau: float | None, per_slice: bool, mu_input: bool | float = False
+) -> vaq.VAFQMC:
     fermion: dict[str, Any] = dict(particle_type="spinful_fermion")
+    kwargs: dict[str, Any] = dict(per_slice=per_slice)
+    if mu_input is not False:
+        kwargs["mu"] = MU[case] if mu_input is True else mu_input
     if case == "det":
         # closed shell with anti-periodic boundary, half filling
         qtx.sites.Chain(4, boundary=-1, Nparticles=(2, 2), **fermion)
         proj = [vaq.hopping(0.1), vaq.spin_field(0.2, staggered=True)]
-        return vaq.VAFQMC(
-            Hubbard(4.0), tau or 0.6, None, proj, nslices=2, per_slice=per_slice
-        )
+        return vaq.VAFQMC(Hubbard(4.0), tau or 0.6, None, proj, nslices=2, **kwargs)
     if case == "det_doped":
         # doped, with next-nearest hopping: some weights are negative
         qtx.sites.Chain(4, boundary=0, Nparticles=(2, 1), **fermion)
         H = Hubbard(6.0, [1.0, 0.6], [1, 2])
         ref = [vaq.spin_field(0.2, staggered=True)]
         return vaq.VAFQMC(
-            H, tau or 1.6, ref, [vaq.hopping(0.2, 2)], nslices=1, per_slice=per_slice
+            H, tau or 1.6, ref, [vaq.hopping(0.2, 2)], nslices=1, **kwargs
         )
     if case == "det_mixing":
         # spin-flip fields, two slices with a trainable geometric Trotter step
@@ -53,12 +68,12 @@ def _build(case: str, tau: float | None, per_slice: bool) -> vaq.VAFQMC:
             vaq.spin_field(0.2, "site", axis="x"),
             vaq.chemical_potential(0.1, "site"),
         ]
-        return vaq.VAFQMC(
-            Hubbard(5.0), tau or 1.0, ref, proj, nslices=2, per_slice=per_slice
-        )
+        return vaq.VAFQMC(Hubbard(5.0), tau or 1.0, ref, proj, nslices=2, **kwargs)
     if case in ("bcs", "hfb"):
         qtx.sites.Chain(3, boundary=0, **fermion)
-        H = Hubbard(6.0, [1.0, 0.7], [1, 2]) - _mu_term(3, 2.0)
+        H = Hubbard(6.0, [1.0, 0.7], [1, 2])
+        if mu_input is False:
+            H = H - _mu_term(3, MU[case])
         ref = [
             vaq.chemical_potential(0.4),
             vaq.singlet_pairing(0.6, 1, "s"),
@@ -68,16 +83,106 @@ def _build(case: str, tau: float | None, per_slice: bool) -> vaq.VAFQMC:
         if case == "hfb":
             ref.append(vaq.spin_field(0.6, axis="x", staggered=True))
             proj.append(vaq.spin_field(0.5, "site", axis="x"))
-        return vaq.VAFQMC(H, tau or 1.6, ref, proj, nslices=2, per_slice=per_slice)
+        return vaq.VAFQMC(H, tau or 1.6, ref, proj, nslices=2, **kwargs)
     raise ValueError(case)
 
 
+def build_twisted(
+    case: str,
+    twist,
+    tau: float | None = None,
+    per_slice: bool = False,
+) -> vaq.VAFQMC:
+    """The model of a test case with twisted boundary conditions, on a chain whose
+    nearest images are unique. ``twist`` is one angle or an array ``(ntwist, 1)``;
+    ``None`` gives the same model without the input."""
+    model = _build_twisted(case, twist, tau, per_slice)
+    if per_slice:
+        alpha = np.asarray(model.projector.alpha)
+        alpha = alpha + 0.2 * np.random.default_rng(0).standard_normal(alpha.shape)
+        model = eqx.tree_at(lambda m: m.projector.alpha, model, jnp.asarray(alpha))
+    return model
+
+
+def _build_twisted(case: str, twist, tau, per_slice: bool) -> vaq.VAFQMC:
+    fermion: dict[str, Any] = dict(particle_type="spinful_fermion")
+    kwargs: dict[str, Any] = dict(per_slice=per_slice, nslices=2, twist=twist)
+    if case == "det":
+        # anti-periodic and twisted: the sign of the boundary and the phase
+        qtx.sites.Chain(4, boundary=-1, Nparticles=(2, 2), **fermion)
+        proj = [vaq.hopping(0.1), vaq.spin_field(0.2, staggered=True)]
+        return vaq.VAFQMC(Hubbard(4.0), tau or 0.6, None, proj, **kwargs)
+    if case == "det_mixing":
+        qtx.sites.Chain(3, Nparticles=3, **fermion)
+        ref = [
+            vaq.spin_field(0.5, axis="x", staggered=True),
+            vaq.spin_field(0.3, "site"),
+        ]
+        proj = [
+            vaq.spin_field(0.2, "site", axis="x"),
+            vaq.chemical_potential(0.1, "site"),
+            vaq.hopping(0.2),
+        ]
+        return vaq.VAFQMC(Hubbard(5.0), tau or 1.0, ref, proj, **kwargs)
+    if case in ("bcs", "hfb"):
+        qtx.sites.Chain(3, **fermion)
+        ref = [
+            vaq.chemical_potential(0.4),
+            vaq.singlet_pairing(0.6, 1, "s"),
+            vaq.spin_field(0.3, "site"),
+        ]
+        proj = [vaq.singlet_pairing(0.4, 0), vaq.hopping(0.3)]
+        if case == "hfb":
+            ref.append(vaq.spin_field(0.6, axis="x", staggered=True))
+            proj.append(vaq.spin_field(0.5, "site", axis="x"))
+        H = Hubbard(6.0)
+        return vaq.VAFQMC(H, tau or 1.2, ref, proj, mu=MU[case], **kwargs)
+    raise ValueError(case)
+
+
+def chart_is_valid(model: vaq.VAFQMC, chart=None) -> bool:
+    """Whether a reference configuration of the HFB sign, by default the one of
+    the model, suits the reference state of every twist: the upper block of the
+    permuted annihilator matrix is well conditioned. Rows of equal norm are
+    chosen by rounding, so two valid charts of one state can differ."""
+    backend = model.backend
+    M = backend.nmodes
+    charts = np.asarray(model.chart if chart is None else chart).reshape(-1, 2 * M)
+    twist = model.twist
+    twists = [twist] if twist is None or twist.ndim == 1 else list(twist)
+    assert len(charts) == len(twists)
+    for perm, twist in zip(charts, twists):
+        if not np.array_equal(np.sort(perm), np.arange(2 * M)):
+            return False
+        G0 = backend.generator(*model._matrices(model.reference, twist))
+        W0 = np.asarray(backend.reference(G0)[0])
+        if not np.linalg.cond(W0[perm][:M]) < 1e6:
+            return False
+    return True
+
+
+def hopping_matrix(operator, M: int) -> np.ndarray:
+    """The one-body matrix of the hoppings of an operator, with complex amplitudes
+    as in the twisted Hamiltonians of quantax, which `parse_hubbard` rejects."""
+    K = np.zeros((M, M), complex)
+    for term in operator.op_list:
+        for J, inds in zip(term.strength, term.indices):
+            if term.opstr == "+-":
+                K[inds[0], inds[1]] += J
+            elif term.opstr == "-+":
+                K[inds[1], inds[0]] -= J
+    return K
+
+
 def reference_vector(model: vaq.VAFQMC, fock: FockRef) -> np.ndarray:
-    """The reference state of the model as a Fock vector, built independently."""
+    """The reference state of the model as a Fock vector, built in the Fock space
+    from the one-body matrices of `VAFQMC.mf_matrices`. These matrices are checked
+    on their own in ``test_mu.py`` and ``test_twist.py``."""
     lat = qtx.get_lattice()
     N = lat.Nsites
-    h0 = np.asarray(model.reference.h())
-    d0 = model.reference.delta()
+    # with the chemical potential of the model, if it has one
+    h0, d0 = model.mf_matrices(model.reference)
+    h0 = np.asarray(h0)
     name = model.backend.name
     if name == "bcs":
         return fock.ground_state(fock.quad(h0, np.asarray(d0)), fock.sz_sector(0))
@@ -86,7 +191,7 @@ def reference_vector(model: vaq.VAFQMC, fock: FockRef) -> np.ndarray:
         return fock.ground_state(fock.quad(h0, d0))
     if isinstance(lat.Nparticles, tuple):
         Nup, Ndn = lat.Nparticles
-        phi = np.zeros((2 * N, Nup + Ndn))
+        phi = np.zeros((2 * N, Nup + Ndn), dtype=h0.dtype)
         phi[:N, :Nup] = np.linalg.eigh(h0[:N, :N])[1][:, :Nup]
         phi[N:, Nup:] = np.linalg.eigh(h0[N:, N:])[1][:, :Ndn]
         return fock.slater(phi)
@@ -97,9 +202,16 @@ def exact(model: vaq.VAFQMC):
     """``(fock, x, W, e)``: all field configurations with exact weights and local
     energies of the model."""
     T = model.hubbard
-    fock = FockRef(T.K, T.U, T.const)
+    fock = FockRef(np.asarray(model.hamiltonian_matrix()), T.U, T.const)
     x, W, e, _ = fock.exact(model, reference_vector(model, fock))
     return fock, jnp.asarray(x), W, e
+
+
+def jacobian(state: vaq.AFState, x, seed: int = 0):
+    """``state.jacobian`` with random weights of the local energies, the same for
+    every call with the same number of samples: ``(dlogw, explicit)``."""
+    weights = np.random.default_rng(seed).standard_normal(len(x))
+    return state.jacobian(x, weights)
 
 
 def exact_energy(model: vaq.VAFQMC) -> float:

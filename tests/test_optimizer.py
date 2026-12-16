@@ -3,7 +3,7 @@ import pytest
 import scipy.optimize
 import jax.numpy as jnp
 from quantax_extension import vafqmc as vaq
-from _cases import build, exact, exact_energy
+from _cases import build, exact, exact_energy, jacobian
 
 
 def test_reweighted_mean():
@@ -22,7 +22,7 @@ def test_chunked_evaluation_matches(per_slice):
     x = x[:64]
     for a, b in zip(state.measure(x), chunked.measure(x)):
         assert np.allclose(a, b)
-    for a, b in zip(state.jacobian(x), chunked.jacobian(x)):
+    for a, b in zip(jacobian(state, x), jacobian(chunked, x)):
         assert np.allclose(a, b)
 
 

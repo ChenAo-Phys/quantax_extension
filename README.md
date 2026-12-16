@@ -75,6 +75,8 @@ The ansatz applies a projector to a mean-field reference state. The projector al
 
   By default the cheapest compatible backend is chosen.
 - **Mean-field parametrizations**: chemical potentials, spin fields (collinear or not), hoppings and singlet pairings, each with its own site grouping. There are also ready-made sets: the stripe set (Eq. 19 of the paper) and the uniform set (Eq. 21).
+- **Chemical potential**: `VAFQMC(H, ..., mu=...)` works with `H - mu N`, with `H` given without the chemical potential. `mu` enters the Hamiltonian, the reference state and the projector together, and `state.mu = ...` changes it without recompiling anything.
+- **Twisted boundary conditions**: `VAFQMC(H, ..., twist=...)` takes one twist or a batch of twists for twist averaging, with every Markov chain on one of the twists. The twists can be changed without recompiling as well.
 - **Measurements**: local estimators of any quantax operator by Wick contractions (`AFState.local_operator`), not only the energy.
 - **Performance**: batched determinants and Pfaffians from [fermix](https://github.com/ChenAo-Phys/fermix). The sampler delays the low-rank updates of the field flips over blocks of sites, so that most of the work is matrix products. Chains are sharded over all visible devices.
 
@@ -110,6 +112,70 @@ for it in range(100):
 A field configuration has shape `(2, nlayers, Nsites)`. It holds the ket fields first, then the bra fields. The layers are in the order they act on the reference state.
 
 JAX reserves most of the GPU memory by default. On a shared GPU, limit it before you import JAX, e.g. `XLA_PYTHON_CLIENT_MEM_FRACTION=0.3`.
+
+### Grand-canonical ensemble
+
+The `bcs` and `hfb` backends don't conserve the particle number, so the density is set by a chemical potential. Give it as `mu` instead of adding `-mu N` to the operator. Then you can tune it during the optimization, and nothing is compiled again:
+
+```python
+# no Nparticles; the anti-periodic axis keeps the momenta off the nodes of the
+# d-wave pairing, so that the density changes smoothly with mu
+qtx.sites.Grid([4, 4], boundary=[1, -1], particle_type="spinful_fermion")
+model = vaq.VAFQMC(
+    qtx.operator.Hubbard(4.0),
+    tau=1.0,
+    reference=vaq.uniform_terms(dwave=0.3),
+    projector=vaq.uniform_terms(),
+    mu=1.5,
+)
+state = vaq.AFState(model)
+sampler = vaq.AFSampler(state, nsamples=256, thermal_sweeps=10)
+optimizer = vaq.SR(state)
+
+N_target = 14
+for it in range(80):
+    state.update(0.01 * optimizer.get_step(sampler.sweep()))
+    # optimizer.energy is the energy of H - mu N for the mu of this step
+    print(it, state.mu, optimizer.energy, optimizer.particle_number)
+    state.mu -= 0.02 * (optimizer.particle_number - N_target)
+```
+
+`mu` is subtracted from the one-body matrix of the Hamiltonian and of both mean-field Hamiltonians, so the reference state and the projector follow it. Trainable chemical potentials of the mean-field Hamiltonians (`vaq.chemical_potential`) add to it. `state.save` stores `mu` with the parameters, and such a file only loads into a model that is also built with `mu`.
+
+### Twisted boundary conditions
+
+Give the Hamiltonian and the mean-field terms without twist, on a periodic lattice, and the twist angles as `twist`. The convention is the one of `quantax.operator.Hubbard(twist=...)`: a spin-up fermion taken once around an axis picks up `exp(i theta)`, a spin-down fermion its conjugate, and the twist is spread over the bonds, so the lattice stays translation invariant. The same phases multiply the hoppings and pairings of the reference state and of the projector. All backends work with a twist.
+
+A batch of twists of shape `(ntwist, ndim)` gives twist-averaged boundary conditions. The chains are ordered by twist, with `nsamples / ntwist` chains for each, and the optimizers minimize the average of the energies of the twists:
+
+```python
+import numpy as np
+
+qtx.sites.Square(4, Nparticles=(8, 8), particle_type="spinful_fermion")
+twists = np.random.default_rng(0).uniform(-np.pi, np.pi, (16, 2))
+model = vaq.VAFQMC(
+    qtx.operator.Hubbard(4.0),  # without twist
+    tau=1.0,
+    reference=vaq.uniform_terms(af=0.3),
+    projector=vaq.uniform_terms(),
+    twist=twists,
+)
+state = vaq.AFState(model)
+sampler = vaq.AFSampler(state, nsamples=16 * 32, thermal_sweeps=10)  # 32 chains per twist
+optimizer = vaq.SR(state)
+
+for it in range(100):
+    state.update(0.02 * optimizer.get_step(sampler.sweep()))
+    print(it, optimizer.energy / 16, "+-", optimizer.energy_error / 16)
+```
+
+- After every parameter update, the reference state and the propagators of a twist are diagonalised once for all sweeps and measurements, whatever the number of chains of the twist, and once more with their derivatives for the gradient.
+- With a twist the matrices and the weights are complex, which costs a few times the time and memory of the real case. The energy is still real: `sign` is the phase of the weight, and the estimators use its real part. With opposite angles for the two spins, the weights are complex at half filling as well, where they are positive without twist.
+- The energy of every twist is its own ratio estimate, `vaq.reweighted_mean(sign, eloc, ntwist)`, with a bias of the order of the inverse number of chains of the twist. Use enough chains per twist; 2 is the minimum.
+- `state.twist = new_twists` changes the twists without recompiling, e.g. to draw new random twists. The shape has to stay the same. The chains continue from the fields of the old twists, so sweep a few times before the next samples, e.g. `sampler.sweep(5)`.
+- With several devices, the number of twists has to be a multiple of the number of devices.
+- For the gradient, the derivatives of the reference states and propagators of `max_parallel / chains per twist` twists are held at a time, each of them `nparams` times the size of the propagators. Set `max_parallel` for large lattices: without it, all twists of a device are handled at once.
+- A twist along an axis needs unique nearest neighbors along it: it is not defined for an axis of 2 cells. Angles along open axes have to be 0.
 
 ### Examples
 

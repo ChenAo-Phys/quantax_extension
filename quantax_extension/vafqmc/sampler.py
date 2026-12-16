@@ -29,6 +29,8 @@ class AFSamples:
     sign: jax.Array | None = None
     #: Local energy of every sample.
     eloc: jax.Array | None = None
+    #: Local particle number of every sample, for the backends that don't conserve it.
+    nloc: jax.Array | None = None
 
     @property
     def nsamples(self) -> int:
@@ -68,25 +70,54 @@ def _sweep_basis(backend: Backend, shared: Shared) -> tuple[tuple, tuple, tuple]
     """``(phi_in, props, props_T)`` of every block in the basis of the sweep: the
     rows in site-major order, so that the rows of a block of consecutive sites are a
     contiguous slice, with ``phi_in`` transposed to ``(nocc, dim)`` and the
-    transposed propagators ``props_T``."""
+    transposed propagators ``props_T``.
+
+    For a batch of twists, ``phi_in`` keeps its leading axis over the twists, and
+    the propagators have it after the axis of the layers, ``(L, ntwist, dim, dim)``.
+    """
     phi_in, props, props_T = [], [], []
     for p, phi, P in zip(_site_major(backend), shared.phi_in, shared.props):
-        phi_in.append(phi[p].T)
-        P = P[:, p][:, :, p]
+        if phi.ndim == 2:
+            phi_in.append(phi[p].T)
+            P = P[:, p][:, :, p]
+        else:
+            phi_in.append(phi[:, p].mT)
+            P = jnp.moveaxis(P[:, :, p][:, :, :, p], 1, 0)
         props.append(P)
         props_T.append(jnp.swapaxes(P, -1, -2))
     return tuple(phi_in), tuple(props), tuple(props_T)
+
+
+def _shared_matmul(F: jax.Array, P: jax.Array) -> jax.Array:
+    """``F @ P`` for the matrices ``F`` of all chains, shape ``(b, n, dim)``, and a
+    matrix ``P`` shared by all chains, ``(dim, dim)``, or by the chains of every
+    twist, ``(ntwist, dim, dim)`` with the chains ordered by twist: one matrix
+    product per twist with all its chains stacked."""
+    if P.ndim == 2:
+        return F @ P
+    ntwist, (b, n, dim) = P.shape[0], F.shape
+    out = F.reshape(ntwist, (b // ntwist) * n, dim) @ P
+    return out.reshape(b, n, P.shape[-1])
+
+
+def _per_chain(p: jax.Array, b: int) -> jax.Array:
+    """A matrix shared by all chains, or by the chains of every twist (leading
+    axis), for each of the ``b`` chains."""
+    if p.ndim == 2:
+        return jnp.broadcast_to(p, (b,) + p.shape)
+    return jnp.repeat(p, b // p.shape[0], axis=0)
 
 
 def _propagate_t(backend, lam, s, phi_in_t, props_t):
     """`propagate` in the basis of the sweep, with the states transposed: one
     matrix ``phi^T`` of shape ``(b, nocc, dim)`` per block."""
     b = s.shape[0]
-    F = tuple(jnp.broadcast_to(p, (b,) + p.shape) for p in phi_in_t)
+    F = tuple(_per_chain(p, b) for p in phi_in_t)
     for l in range(lam.shape[0]):
         logm = backend.hs_logmult(lam[l], s[:, l], site_major=True)
         F = tuple(
-            (Fb * jnp.exp(m)[:, None, :]) @ PT[l] for Fb, m, PT in zip(F, logm, props_t)
+            _shared_matmul(Fb * jnp.exp(m)[:, None, :], PT[l])
+            for Fb, m, PT in zip(F, logm, props_t)
         )
     return F
 
@@ -251,7 +282,10 @@ def _sweep_side(
 
     All states are transposed and in the basis of the sweep (see `_sweep_basis`):
     ``R_l^T`` of shape ``(b, nocc, dim)``, so that the propagation by the shared
-    one-body propagators is one matrix product with all chains stacked.
+    one-body propagators is one matrix product with all chains stacked. With a
+    batch of twists, the chains are ordered by twist and the propagation is one
+    such product per twist (`_shared_matmul`). Everything else is done per chain,
+    so the decision to keep the carried inverse is still one for all chains.
 
     :param basis: ``(phi_in_t, props, props_t)`` from `_sweep_basis`.
     :param F_other: The transposed state of the other side, ``(b, nocc, dim)``.
@@ -280,7 +314,7 @@ def _sweep_side(
     # centre down, with D_L = 1
     def back(E, inp):
         ms, Ps = inp
-        E = tuple((Eb * m[:, None, :]) @ P for Eb, m, P in zip(E, ms, Ps))
+        E = tuple(_shared_matmul(Eb * m[:, None, :], P) for Eb, m, P in zip(E, ms, Ps))
         return E, E
 
     ms = tuple(jnp.concatenate([jnp.exp(m[1:]), jnp.ones_like(m[:1])]) for m in logm_l)
@@ -310,10 +344,10 @@ def _sweep_side(
         Oinv = correct(O, Oinv, R)
         return correct(O, Oinv, residual(O, Oinv))
 
-    F0 = tuple(jnp.broadcast_to(p, (b,) + p.shape) for p in phi_in_t)
+    F0 = tuple(_per_chain(p, b) for p in phi_in_t)
     # no inverse yet: the first layer always factorises
     Oinv0 = tuple(
-        jnp.zeros((b, p.shape[0], p.shape[0]), jnp.result_type(E, p))
+        jnp.zeros((b, p.shape[-2], p.shape[-2]), jnp.result_type(E, p))
         for E, p in zip(envs, phi_in_t)
     )
 
@@ -370,7 +404,8 @@ def _sweep_side(
         # the field factor of the new fields of the layer, then the propagator
         logm_new = backend.hs_logmult(lam_l, s_l, site_major=True)
         F = tuple(
-            (Fb * jnp.exp(m)[:, None, :]) @ PT for Fb, m, PT in zip(F, logm_new, PT_l)
+            _shared_matmul(Fb * jnp.exp(m)[:, None, :], PT)
+            for Fb, m, PT in zip(F, logm_new, PT_l)
         )
         return (F, Oinv, keys, nacc), (s_l, res)
 
@@ -449,7 +484,8 @@ class AFSampler:
         :param state: The state defining the weight.
         :param nsamples:
             Number of samples, i.e. of Markov chains. It should be a multiple of
-            the number of devices.
+            the number of devices. For a model with a batch of twists, the chains
+            are ordered by twist, with ``nsamples / ntwist`` chains for each.
         :param thermal_sweeps: Number of sweeps for the initial thermalisation.
         :param sweep_steps: Number of sweeps between two samples.
         :param initial_fields: Initial fields of the chains, random by default.
@@ -474,6 +510,7 @@ class AFSampler:
                 "`nsamples` should be a multiple of the number of devices, but got "
                 f"{nsamples} samples and {jax.device_count()} devices."
             )
+        state.check_batch(nsamples)
         self._state = state
         self._nsamples = nsamples
         self._thermal_sweeps = thermal_sweeps
@@ -518,15 +555,27 @@ class AFSampler:
         """The current fields of all chains."""
         return self._fields
 
-    def _sweep_fn(self, model, x, key, nsweeps):
+    def _sweep_fn(self, model, shared, x, key, nsweeps):
         nsamples = x.shape[0]
         keys = jax.vmap(jr.fold_in, in_axes=(None, 0))(key, jnp.arange(nsamples))
-        delay, refresh = self._delay, self._refresh
-        fn = lambda shared, x, kd, n: sweep_fields(
-            model.backend, shared, x, kd, n, delay, refresh
-        )
-        fn = shmap(fn, in_axes=(None, 0, 0, None), out_axes=0)
-        x, _, nacc = fn(model.prepare(), x, jr.key_data(keys), nsweeps)
+        delay, refresh, backend = self._delay, self._refresh, model.backend
+        if model.ntwist is None:
+            fn = lambda shared, x, kd, n: sweep_fields(
+                backend, shared, x, kd, n, delay, refresh
+            )
+            fn = shmap(fn, in_axes=(None, 0, 0, None), out_axes=0)
+            x, _, nacc = fn(shared, x, jr.key_data(keys), nsweeps)
+            return x, jnp.sum(nacc)
+
+        # A batch of twists: the states and propagators of the twists are
+        # distributed like the chains, which are ordered by twist.
+        def sweep(lam, parts, x, kd, n):
+            shared = Shared(parts[0], parts[1], lam)
+            return sweep_fields(backend, shared, x, kd, n, delay, refresh)
+
+        sweep = shmap(sweep, in_axes=(None, 0, 0, 0, None), out_axes=0)
+        parts = (shared.phi_in, shared.props)
+        x, _, nacc = sweep(shared.lam, parts, x, jr.key_data(keys), nsweeps)
         return x, jnp.sum(nacc)
 
     def reset(
@@ -560,7 +609,9 @@ class AFSampler:
             nsweeps = self._sweep_steps
         if nsweeps > 0:
             n = np.asarray(nsweeps, dtype=np.int32)
-            x, nacc = self._sweep(self._state.model, self._fields, get_subkeys(), n)
+            state = self._state
+            shared = state.prepare()
+            x, nacc = self._sweep(state.model, shared, self._fields, get_subkeys(), n)
             self._fields = x
             nprop = nsweeps * self._nsamples * int(np.prod(self._state.field_shape))
             self._acceptance = float(nacc) / nprop

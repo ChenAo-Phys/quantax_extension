@@ -30,6 +30,7 @@ from __future__ import annotations
 import numpy as np
 import jax
 import jax.numpy as jnp
+from jax import lax
 import fermix
 from ..fermion_mf.wick import contraction_matrix
 from .hamiltonian import check_lattice
@@ -57,6 +58,8 @@ class Backend:
         self.dims = tuple(int(d) for d in dims)
         self.noccs = tuple(int(n) for n in noccs)
         self.nblocks = len(self.dims)
+        #: The particle number, or None for a backend that doesn't conserve it.
+        self.nparticles: int | None = None
         #: Per block, the rows rescaled by the auxiliary field of each site, (Nsites, r).
         self.rows = tuple(np.asarray(r, dtype=np.int32) for r in rows)
         #: log-multiplier of row k of site j: coef[k] lam_j s_j + shift[k] log cosh lam_j
@@ -149,7 +152,7 @@ class Backend:
         raise NotImplementedError
 
     # ------------------------------------------- sign, when `sign_from_det` is False
-    def choose_chart(self, W0: np.ndarray) -> np.ndarray:
+    def choose_chart(self, W0: jax.Array) -> jax.Array:
         """The reference Fock configuration of the sign computation, as a row
         permutation. Only for backends whose `sign_from_det` is False."""
         raise NotImplementedError
@@ -209,6 +212,7 @@ class DetBackend(Backend):
             super().__init__(
                 N, (2 * N,), (Nparticles,), (rows,), ([1, -1],), ([-1, -1],)
             )
+        self.nparticles = sum(self.noccs)
 
     def generator(self, h, delta):
         if not self.spin_blocks:
@@ -251,8 +255,8 @@ class NambuBackend(Backend):
         if sites.Nparticles is not None:
             raise ValueError(
                 "The BCS backend works in the grand-canonical ensemble. Define the "
-                "lattice without `Nparticles` and add a chemical potential to the "
-                "Hamiltonian."
+                "lattice without `Nparticles` and set the density by the chemical "
+                "potential `mu` of the model."
             )
         N = sites.Nsites
         rows = np.stack([np.arange(N), np.arange(N) + N], axis=1)
@@ -299,8 +303,8 @@ class HFBBackend(Backend):
         if sites.Nparticles is not None:
             raise ValueError(
                 "The HFB backend works in the grand-canonical ensemble. Define the "
-                "lattice without `Nparticles` and add a chemical potential to the "
-                "Hamiltonian."
+                "lattice without `Nparticles` and set the density by the chemical "
+                "potential `mu` of the model."
             )
         N = sites.Nsites
         ar = np.arange(N)
@@ -320,7 +324,7 @@ class HFBBackend(Backend):
         sx = jnp.roll(jnp.eye(2 * M, dtype=P.dtype), M, axis=0)
         return sx - jnp.roll(P, M, axis=-2)
 
-    def choose_chart(self, W0: np.ndarray) -> np.ndarray:
+    def choose_chart(self, W0: jax.Array) -> jax.Array:
         r"""
         Choose the Fock configuration :math:`|n\rangle` used as the reference of
         the sign computation, returned as a permutation of the rows of
@@ -331,21 +335,29 @@ class HFBBackend(Backend):
         :math:`X` of the permuted :math:`\mathcal{W}`, which must be well
         conditioned. One row of every pair :math:`(c_j, c_j^\dagger)` is selected
         greedily by a pivoted Gram-Schmidt process on the rows of ``W0``.
+
+        The function can be compiled and mapped over a batch of states, e.g. the
+        reference states of a batch of twists.
         """
         M = self.nmodes
-        R = np.array(W0, dtype=np.complex128)
-        perm = np.arange(2 * M)
-        alive = np.ones(M, dtype=bool)
-        for _ in range(M):
-            norms = np.sum(np.abs(R) ** 2, axis=1) * np.tile(alive, 2)
-            a = int(np.argmax(norms))
+        R0 = jnp.asarray(W0)
+
+        def step(_, carry):
+            R, perm, alive = carry
+            norms = jnp.sum(jnp.abs(R) ** 2, axis=1) * jnp.tile(alive, 2)
+            a = jnp.argmax(norms)
             j = a % M
-            if a >= M:
-                perm[j], perm[j + M] = j + M, j
-            q = R[a] / np.sqrt(norms[a])
-            R = R - np.outer(R @ q.conj(), q)
-            alive[j] = False
-        return perm.astype(np.int32)
+            # the mode j is occupied in |n> if its c^+ row was selected
+            swap = a >= M
+            perm = perm.at[j].set(jnp.where(swap, j + M, j))
+            perm = perm.at[j + M].set(jnp.where(swap, j, j + M))
+            q = R[a] / jnp.sqrt(norms[a])
+            R = R - jnp.outer(R @ q.conj(), q)
+            return R, perm, alive.at[j].set(0)
+
+        perm = jnp.arange(2 * M, dtype=jnp.int32)
+        alive = jnp.ones(M, jnp.finfo(R0.dtype).dtype)
+        return lax.fori_loop(0, M, step, (R0, perm, alive))[1]
 
     def weight_sign(self, shared, x: jax.Array) -> jax.Array:
         r"""

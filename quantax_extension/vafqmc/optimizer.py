@@ -1,4 +1,5 @@
 from __future__ import annotations
+from functools import partial
 from typing import Callable, NamedTuple
 import jax
 import jax.numpy as jnp
@@ -12,7 +13,8 @@ from .state import AFState
 class Estimate(NamedTuple):
     """A sign-reweighted Monte Carlo estimate."""
 
-    #: The mean :math:`\langle S O \rangle / \langle S \rangle`.
+    #: The mean :math:`\langle S O \rangle / \langle S \rangle`, averaged over the
+    #: twists of a batch of twists.
     mean: jax.Array
     #: The statistical error of the mean, assuming independent samples.
     error: jax.Array
@@ -20,21 +22,49 @@ class Estimate(NamedTuple):
     sign: jax.Array
 
 
-@jax.jit
-def reweighted_mean(sign: jax.Array, oloc: jax.Array) -> Estimate:
+def _by_twist(a: jax.Array, ntwist: int | None) -> jax.Array:
+    """An array with one entry per sample, ordered by twist, as one row per twist.
+    Without a batch of twists all samples are one row."""
+    return a.reshape(1 if ntwist is None else ntwist, -1, *a.shape[1:])
+
+
+def _ratios(sign: jax.Array, oloc: jax.Array, ntwist: int | None):
+    """``(S, Sbar, means)`` by twist: the real part of the signs, their average and
+    the ratio estimate of every twist."""
+    S = _by_twist(jnp.real(sign), ntwist)
+    Sbar = jnp.mean(S, axis=1)
+    means = jnp.mean(_by_twist(jnp.real(sign * oloc), ntwist), axis=1) / Sbar
+    return S, Sbar, means
+
+
+@partial(jax.jit, static_argnames="ntwist")
+def reweighted_mean(
+    sign: jax.Array, oloc: jax.Array, ntwist: int | None = None
+) -> Estimate:
     r"""
     The ratio estimator
     :math:`\langle\langle \mathrm{Re}(S o) \rangle\rangle / \langle\langle \mathrm{Re}\, S \rangle\rangle`
     of Eq. (14) of the VAFQMC paper for samples drawn from :math:`|W|`, with the
     error from the linearised variance of the ratio.
+
+    :param ntwist:
+        The number of twists of a model with a batch of twists. The ratio is then
+        taken for every twist, and the result is the average over the twists:
+        every twist has its own normalisation, so one ratio of all samples would
+        weight the twists by their average signs. The samples have to be ordered
+        by twist, with the same number for each, like the fields of a sampler.
+        To combine several sweeps, join the samples of every twist, e.g. stack the
+        sweeps along a second axis and flatten, not one sweep after the other.
+        The ratio of a twist has a bias of the order of the inverse number of its
+        samples, which the average over the twists doesn't reduce.
     """
-    S = jnp.real(sign)
-    num = jnp.real(sign * oloc)
-    Sbar = jnp.mean(S)
-    mean = jnp.mean(num) / Sbar
-    resid = num - mean * S
-    error = jnp.sqrt(jnp.mean(resid**2) / resid.size) / jnp.abs(Sbar)
-    return Estimate(mean, error, Sbar)
+    S, Sbar, means = _ratios(sign, oloc, ntwist)
+    resid = _by_twist(jnp.real(sign * oloc), ntwist) - means[:, None] * S
+    # the residuals are taken around the mean of the same samples
+    nper = S.shape[1]
+    variances = jnp.sum(resid**2, axis=1) / (nper * max(nper - 1, 1) * Sbar**2)
+    error = jnp.sqrt(jnp.sum(variances)) / S.shape[0]
+    return Estimate(jnp.mean(means), error, jnp.mean(Sbar))
 
 
 class _Gradient(NamedTuple):
@@ -43,34 +73,70 @@ class _Gradient(NamedTuple):
     estimate: Estimate
     #: The full gradient, shape ``(nparams,)``.
     grad: jax.Array
-    #: Centred derivatives of log|W| divided by sqrt(nsamples), ``(nsamples, nparams)``.
+    #: Derivatives of log|W|, centred for every twist and divided by
+    #: sqrt(nsamples), ``(nsamples, nparams)``, times the factor of
+    #: `_energy_gradient` that makes the covariances unbiased.
     obar: jax.Array
-    #: Centred, sign-weighted local energies divided by sqrt(nsamples).
+    #: Centred, sign-weighted local energies divided by sqrt(nsamples), times the
+    #: same factor.
     ebar: jax.Array
-    #: The part of the gradient from the derivative of the local energy.
+    #: The part of the gradient from the derivatives of the local energy and of
+    #: the phase of the weight.
     explicit: jax.Array
 
 
-@jax.jit
-def _energy_gradient(sign, eloc, dlogw, deloc) -> _Gradient:
+@partial(jax.jit, static_argnames="ntwist")
+def _cotangents(sign: jax.Array, eloc: jax.Array, ntwist: int | None):
+    """The weights ``(a, p)`` of the derivatives of the local energies and of the
+    phases of the weights in the energy gradient, see `_energy_gradient` and
+    `~quantax_extension.vafqmc.AFState.jacobian`."""
+    _, Sbar, means = _ratios(sign, eloc, ntwist)
+    norm = sign.size * Sbar[:, None]
+    S, e = _by_twist(sign, ntwist), _by_twist(eloc, ntwist)
+    a = S / norm
+    p = -jnp.imag(S * (e - means[:, None])) / norm
+    return a.reshape(-1), p.reshape(-1)
+
+
+@partial(jax.jit, static_argnames="ntwist")
+def _energy_gradient(sign, eloc, dlogw, explicit, ntwist=None) -> _Gradient:
     r"""
-    Energy and its gradient, Eq. (16) of the VAFQMC paper with real weights,
+    Energy and its gradient, Eq. (16) of the VAFQMC paper for weights
+    :math:`W = |W| S` with the phase :math:`S = e^{i \varphi}`,
 
     .. math::
 
-        \partial E = \frac{\langle\langle S [\partial e + (e - E) \partial \log |W|] \rangle\rangle}
-        {\langle\langle S \rangle\rangle}.
+        \partial E = \frac{\langle\langle \mathrm{Re}\, S [\partial e
+        + (e - E) (\partial \log |W| + i \partial \varphi)] \rangle\rangle}
+        {\langle\langle \mathrm{Re}\, S \rangle\rangle}.
 
-    The second term is written as :math:`\bar O^T \bar\epsilon`, where
-    :math:`F = \bar O^T \bar O` is the Fisher matrix of the sampling distribution.
+    The term with :math:`\partial \log |W|` is written as
+    :math:`\bar O^T \bar\epsilon`, where :math:`F = \bar O^T \bar O` is the Fisher
+    matrix of the sampling distribution. The other terms are the sum ``explicit``
+    of `~quantax_extension.vafqmc.AFState.jacobian` with the weights of
+    `_cotangents`; the phase of a real weight has no derivative.
+
+    With a batch of twists, the energy is the average of the energies of the
+    twists, each with its own ratio, and :math:`\partial \log |W|` is centred for
+    every twist, as every twist has its own sampling distribution.
+
+    The covariance of :math:`n` samples centred by their own mean is
+    :math:`1 - 1/n` times the true one. This matters for a batch of twists, where
+    :math:`n` is the number of samples of one twist and more twists don't reduce
+    the bias, so :math:`\bar O` and :math:`\bar\epsilon` carry the factor
+    :math:`\sqrt{n / (n - 1)}`, which corrects both the gradient and :math:`F`.
     """
-    est = reweighted_mean(sign, eloc)
-    S = jnp.real(sign)
-    nsamples = S.size
-    resid = S * (jnp.real(eloc) - est.mean)
-    explicit = S @ deloc / (nsamples * est.sign)
-    obar = (dlogw - jnp.mean(dlogw, axis=0, keepdims=True)) / jnp.sqrt(nsamples)
-    ebar = resid / (jnp.sqrt(nsamples) * est.sign)
+    est = reweighted_mean(sign, eloc, ntwist)
+    S, Sbar, means = _ratios(sign, eloc, ntwist)
+    nsamples, nper = sign.size, S.shape[1]
+    scale = jnp.sqrt(nper / (max(nper - 1, 1) * nsamples))
+    resid = jnp.real(
+        _by_twist(sign, ntwist) * (_by_twist(eloc, ntwist) - means[:, None])
+    )
+    ebar = (scale * resid / Sbar[:, None]).reshape(-1)
+    O = _by_twist(dlogw, ntwist)
+    obar = scale * (O - jnp.mean(O, axis=1, keepdims=True))
+    obar = obar.reshape(dlogw.shape)
     return _Gradient(est, explicit + ebar @ obar, obar, ebar, explicit)
 
 
@@ -86,6 +152,7 @@ class _Optimizer:
     def __init__(self, state: AFState):
         self._state = state
         self._estimate = None
+        self._number = None
 
     @property
     def state(self) -> AFState:
@@ -93,7 +160,8 @@ class _Optimizer:
 
     @property
     def energy(self) -> float | None:
-        """Energy of the last step."""
+        r"""Energy of the last step, the one of :math:`H - \mu N` for a model with
+        a chemical potential."""
         return None if self._estimate is None else float(self._estimate.mean)
 
     @property
@@ -106,13 +174,45 @@ class _Optimizer:
         """Average sign of the last step."""
         return None if self._estimate is None else float(self._estimate.sign)
 
+    @property
+    def particle_number(self) -> float | None:
+        """Particle number of the last step: the fixed number of a backend that
+        conserves it, and the estimate from the samples otherwise."""
+        fixed = self._state.model.backend.nparticles
+        if fixed is not None:
+            return float(fixed)
+        return None if self._number is None else float(self._number.mean)
+
+    @property
+    def particle_number_error(self) -> float | None:
+        """Statistical error of the particle number of the last step."""
+        if self._state.model.backend.nparticles is not None:
+            return 0.0
+        return None if self._number is None else float(self._number.error)
+
     def _gradient(self, samples: AFSamples | jax.Array) -> _Gradient:
         if not isinstance(samples, AFSamples):
             samples = AFSamples(samples)
-        sign, _, eloc = self._state.measure(samples.fields)
+        state = self._state
+        ntwist = state.ntwist
+        if ntwist is not None and samples.nsamples < 2 * ntwist:
+            raise ValueError(
+                "The gradient needs at least 2 samples for every twist, got "
+                f"{samples.nsamples} samples for {ntwist} twists."
+            )
+        if state.model.backend.nparticles is None:
+            # the particle number comes from the contractions of the local energy
+            sign, _, eloc, nloc = state.measure(samples.fields, return_number=True)
+            samples.nloc = nloc
+            self._number = reweighted_mean(sign, nloc, ntwist)
+        else:
+            sign, _, eloc = state.measure(samples.fields)
         samples.sign, samples.eloc = sign, eloc
-        dlogw, deloc = self._state.jacobian(samples.fields)
-        out = _energy_gradient(sign, eloc, dlogw, deloc)
+        a, p = _cotangents(sign, eloc, ntwist)
+        # the weights are complex with a twist, and their phases have derivatives
+        p = p if state.twist is not None else None
+        dlogw, explicit = state.jacobian(samples.fields, a, p)
+        out = _energy_gradient(sign, eloc, dlogw, explicit, ntwist)
         self._estimate = out.estimate
         return out
 
@@ -129,9 +229,10 @@ class SR(_Optimizer):
     Eqs. (16-18) of the VAFQMC paper.
 
     With more samples than parameters, :math:`F` is formed and inverted with the
-    regularisation of the paper. With more parameters than samples, :math:`F` is
-    singular, and the step is computed by a least-squares solver of quantax in the
-    space of the samples (MinSR).
+    regularisation of the paper. With more parameters than independent rows of
+    :math:`\bar O` (the samples minus one per twist), :math:`F` is singular, and
+    the step is computed by a least-squares solver of quantax in the space of the
+    samples (MinSR).
     """
 
     def __init__(
@@ -151,9 +252,9 @@ class SR(_Optimizer):
             A solver of quantax for :math:`\bar O x = b`, e.g.
             `quantax.optimizer.auto_shift_eig`, which chooses between SR and
             MinSR by the shape of :math:`\bar O`. By default, the direct solution
-            with ``rshift`` and ``ashift`` if there are at least as many samples
-            as parameters, and ``auto_shift_eig()`` otherwise. A given solver is
-            used in both cases, with its own regularisation.
+            with ``rshift`` and ``ashift`` if :math:`\bar O` has at least as many
+            independent rows as parameters, and ``auto_shift_eig()`` otherwise. A
+            given solver is used in both cases, with its own regularisation.
 
             The part of the gradient from the derivative of the local energy,
             :math:`g_1`, is not of the form :math:`\bar O^T b`. The solver first
@@ -174,7 +275,9 @@ class SR(_Optimizer):
         g = self._gradient(samples)
         nsamples, nparams = g.obar.shape
         solver = self._solver
-        if solver is None and nparams > nsamples:
+        # the rows of obar of every twist add up to zero
+        rank = nsamples - (self._state.ntwist or 1)
+        if solver is None and nparams > rank:
             if self._minsr is None:
                 self._minsr = auto_shift_eig()
             solver = self._minsr

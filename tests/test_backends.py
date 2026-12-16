@@ -5,7 +5,7 @@ import quantax as qtx
 from quantax.operator import create_u, create_d, annihilate_u, annihilate_d
 from quantax.operator import number_u, number_d
 from quantax_extension import vafqmc as vaq
-from _cases import build, exact
+from _cases import build, exact, jacobian
 from _fock import FockRef, all_fields
 
 CASES = ["det", "det_doped", "det_mixing", "bcs", "hfb"]
@@ -140,6 +140,25 @@ def test_wick_observables(case):
         assert np.max(np.abs(got - ref) * scale) < 1e-7, name
 
 
+def _choose_chart_reference(W0, M):
+    """The pivoted Gram-Schmidt selection of `HFBBackend.choose_chart`, written as
+    a loop: at every step the row of largest remaining norm among the pairs
+    (c_j, c_j^+) not yet decided, with the row of c_j^+ swapped in if it wins."""
+    R = np.array(W0, dtype=np.complex128)
+    perm = np.arange(2 * M)
+    alive = np.ones(M, dtype=bool)
+    for _ in range(M):
+        norms = np.sum(np.abs(R) ** 2, axis=1) * np.tile(alive, 2)
+        a = int(np.argmax(norms))
+        j = a % M
+        if a >= M:
+            perm[j], perm[j + M] = j + M, j
+        q = R[a] / np.sqrt(norms[a])
+        R = R - np.outer(R @ q.conj(), q)
+        alive[j] = False
+    return perm
+
+
 def test_hfb_sign_is_consistent():
     """Checks of the Pfaffian sign that need no exact reference: a configuration
     with equal bra and ket fields has the weight |phi|^2 > 0, and the sign doesn't
@@ -176,8 +195,9 @@ def test_hfb_sign_is_consistent():
 
     # another valid chart, from the pivoting on randomly reweighted rows
     weights = np.random.default_rng(0).uniform(0.2, 5.0, size=(2 * M, 1))
-    alt = model.backend.choose_chart(W0 * weights)
+    alt = np.asarray(model.backend.choose_chart(jnp.asarray(W0 * weights)))
     assert not np.array_equal(alt, np.asarray(model.chart))
+    assert np.array_equal(alt, _choose_chart_reference(W0 * weights, M))
     assert np.linalg.cond(W0[alt][:M]) < 1e6
     other = eqx.tree_at(lambda m: m.chart, model, jnp.asarray(alt))
     # measure through the model: the state would refresh the chart
@@ -207,5 +227,5 @@ def test_spin_blocks_match_general_determinant():
     assert blocks.model.backend.nblocks == 2 and general.model.backend.nblocks == 1
     for a, b in zip(blocks.measure(x), general.measure(x)):
         assert np.allclose(a, b, atol=1e-10)
-    for a, b in zip(blocks.jacobian(x), general.jacobian(x)):
+    for a, b in zip(jacobian(blocks, x), jacobian(general, x)):
         assert np.allclose(a, b, atol=1e-8)
