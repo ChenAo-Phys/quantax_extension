@@ -5,11 +5,12 @@ import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
 import equinox as eqx
+import fermix
 from quantax.operator import Operator
 from ..fermion_mf.wick import WickTerms, wick_expectation
 from .backend import Backend, make_backend
 from .hamiltonian import HubbardTerms, check_lattice, hubbard_wick_terms, parse_hubbard
-from .linalg import expm_hermitian, slogdet_inv, _mH
+from .linalg import expm_hermitian
 from .meanfield import MFHamiltonian, MFTerm, mean_field
 from .utils import Static, require_x64
 
@@ -322,10 +323,10 @@ def slogdet_inv_blocks(
     """``(sign, logabs, inverses)`` of the block-diagonal matrix with the blocks
     ``Os``. Blocks of equal shape are factorised in one batched call."""
     if len(Os) > 1 and all(O.shape == Os[0].shape for O in Os):
-        sign, logabs, inv = slogdet_inv(jnp.stack(Os, axis=0))
+        sign, logabs, inv = fermix.slogdet(jnp.stack(Os, axis=0), return_inv=True)
         invs = tuple(inv[b] for b in range(len(Os)))
         return jnp.prod(sign, axis=0), jnp.sum(logabs, axis=0), invs
-    signs, logabs, invs = zip(*(slogdet_inv(O) for O in Os))
+    signs, logabs, invs = zip(*(fermix.slogdet(O, return_inv=True) for O in Os))
     return jnp.prod(jnp.stack(signs), axis=0), jnp.sum(jnp.stack(logabs), axis=0), invs
 
 
@@ -336,7 +337,7 @@ def overlap(backend: Backend, shared: Shared, x: jax.Array):
     ``log|det O|`` are those of all blocks together."""
     phiR = propagate(backend, shared, x[..., 0, :, :])
     phiL = propagate(backend, shared, x[..., 1, :, :])
-    Os = tuple(_mH(L) @ R for L, R in zip(phiL, phiR))
+    Os = tuple(L.mT.conj() @ R for L, R in zip(phiL, phiR))
     sign, logabs, Oinv = slogdet_inv_blocks(Os)
     return phiL, phiR, sign, logabs, Oinv
 

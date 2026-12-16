@@ -1,8 +1,6 @@
 """
 Linear algebra kernels of VAFQMC.
 
-- `slogdet_inv`: sign, log|det| and inverse from a single LU factorisation, by
-  ``fermix.slogdet(..., return_inv=True)``.
 - `eigh`: ``jnp.linalg.eigh`` with a second solver for the rare matrices on which
   cuSOLVER fails.
 - `lowest_eigvecs`, `expm_hermitian`: functions of a Hermitian matrix with derivative
@@ -12,44 +10,9 @@ Linear algebra kernels of VAFQMC.
 
 from __future__ import annotations
 import functools
-import warnings
 import jax
 import jax.numpy as jnp
 from jax.lax.linalg import EighImplementation
-import fermix
-from fermix import FermixFallbackWarning
-
-
-def _mT(x: jax.Array) -> jax.Array:
-    return jnp.swapaxes(x, -1, -2)
-
-
-def _mH(x: jax.Array) -> jax.Array:
-    return jnp.swapaxes(x, -1, -2).conj()
-
-
-# ------------------------------------------------------------------ slogdet + inverse
-def slogdet_inv(A: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """
-    Sign, log|det| and inverse of matrices of shape ``(..., n, n)``, computed from a
-    single LU factorisation by fermix. Differentiable to any order, with
-    ``d inv = -inv dA inv``.
-
-    :return:
-        ``(sign, logabs, inverse)`` with the conventions of ``jnp.linalg.slogdet``.
-        An exactly singular matrix gives ``(0, -inf)`` and a zero inverse.
-
-    .. note::
-        The batch is always passed explicitly to the kernels, so this function
-        should be called on batched inputs instead of being wrapped by ``jax.vmap``.
-    """
-    batch = A.shape[:-2]
-    n = A.shape[-1]
-    with warnings.catch_warnings():
-        # the generic path off a GPU is intended, e.g. in tests
-        warnings.simplefilter("ignore", FermixFallbackWarning)
-        sign, logabs, inv = fermix.slogdet(A.reshape(-1, n, n), return_inv=True)
-    return sign.reshape(batch), logabs.reshape(batch), inv.reshape(*batch, n, n)
 
 
 # ------------------------------------------------------------- eigendecomposition
@@ -116,7 +79,7 @@ def _lowest_fn(k: int):
         # first-order perturbation theory between occupied and empty levels only.
         # Rotations inside the occupied space are a gauge of the subspace and are
         # set to zero, which keeps the rule finite for degenerate occupied levels.
-        num = _mH(Vv) @ dH @ Vo
+        num = Vv.mT.conj() @ dH @ Vo
         den = w[None, :k] - w[k:, None]
         return Vo, Vv @ (num / den)
 
@@ -181,7 +144,7 @@ def _expm_hermitian_jvp(primals, tangents):
     half_diff = (w[:, None] - w[None, :]) / 2
     # (f(a) - f(b)) / (a - b) = -t exp(-t (a + b) / 2) sinh(x) / x, x = t (a - b) / 2
     loewner = -t * jnp.exp(-t * half_sum[None]) * _sinhc(t * half_diff[None])
-    A = _mH(V) @ dH @ V
+    A = V.mT.conj() @ dH @ V
     dout = jnp.einsum("ik,tkl,jl->tij", V, loewner * A[None], V.conj())
     dout_t = jnp.einsum("ik,tk,jk->tij", V, -w[None, :] * f, V.conj())
     return out, dout + dout_t * dts[:, None, None]

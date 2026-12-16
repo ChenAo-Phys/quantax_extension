@@ -1,6 +1,5 @@
 import os
 import sys
-import warnings
 
 # CPU tests: the shared GPU is not touched. Set XLA_FLAGS, e.g.
 # "--xla_force_host_platform_device_count=4", to emulate several devices.
@@ -16,9 +15,6 @@ jax.config.update("jax_enable_x64", True)
 import quantax as qtx
 import quantax.symmetry.common_symmetries as common_symmetries
 from quantax.sites import Sites
-from fermix import FermixFallbackWarning
-
-warnings.filterwarnings("ignore", category=FermixFallbackWarning)
 
 
 def _reset_globals():

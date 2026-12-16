@@ -2,7 +2,7 @@ import numpy as np
 import scipy.linalg as sla
 import jax
 import jax.numpy as jnp
-from quantax_extension.vafqmc.linalg import slogdet_inv, lowest_eigvecs, expm_hermitian
+from quantax_extension.vafqmc.linalg import lowest_eigvecs, expm_hermitian
 
 
 def _degenerate_hermitian(key, D=8):
@@ -10,23 +10,6 @@ def _degenerate_hermitian(key, D=8):
     Q, _ = jnp.linalg.qr(jax.random.normal(key, (D, D)))
     w = jnp.array([-2.0, -2.0, -1.0, -1.0, 1.0, 1.0, 1.0, 3.0])
     return (Q * w) @ Q.T
-
-
-def test_slogdet_inv():
-    A = jax.random.normal(jax.random.key(0), (2, 3, 6, 6)) + 3 * jnp.eye(6)
-    sign, logabs, inv = slogdet_inv(A)
-    s0, l0 = jnp.linalg.slogdet(A)
-    assert jnp.allclose(sign, s0) and jnp.allclose(logabs, l0)
-    assert jnp.allclose(inv, jnp.linalg.inv(A))
-
-    w = jax.random.normal(jax.random.key(1), A.shape)
-    f = lambda A: jnp.sum(slogdet_inv(A)[1]) + jnp.sum(slogdet_inv(A)[2] * w)
-    dA = jax.random.normal(jax.random.key(2), A.shape)
-    eps = 1e-6
-    fd = (f(A + eps * dA) - f(A - eps * dA)) / (2 * eps)
-    _, jvp = jax.jvp(f, (A,), (dA,))
-    assert jnp.isclose(jvp, fd, rtol=1e-7)
-    assert jnp.isclose(jnp.sum(jax.grad(f)(A) * dA), fd, rtol=1e-7)
 
 
 def test_lowest_eigvecs_degenerate():

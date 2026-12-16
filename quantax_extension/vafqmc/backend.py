@@ -33,7 +33,7 @@ import jax.numpy as jnp
 import fermix
 from ..fermion_mf.wick import contraction_matrix
 from .hamiltonian import check_lattice
-from .linalg import eigh, lowest_eigvecs, _mH, _mT
+from .linalg import eigh, lowest_eigvecs
 from .meanfield import MFHamiltonian
 
 
@@ -218,7 +218,7 @@ class DetBackend(Backend):
 
     def contraction(self, phiL, phiR, Oinv):
         # G_ba = <c_a^+ c_b>, the transpose of the density matrix rho
-        G = [R @ X @ _mH(L) for L, R, X in zip(phiL, phiR, Oinv)]
+        G = [R @ X @ L.mT.conj() for L, R, X in zip(phiL, phiR, Oinv)]
         G = _block_diag(*G) if self.spin_blocks else G[0]
         return contraction_matrix(G, transposed=True)
 
@@ -269,11 +269,11 @@ class NambuBackend(Backend):
             D = jnp.zeros((N, N), h.dtype)
         else:
             D = delta[:N, N:]
-        return (jnp.block([[h[:N, :N], D], [_mH(D), -_mT(h[N:, N:])]]),)
+        return (jnp.block([[h[:N, :N], D], [D.mT.conj(), -h[N:, N:].mT]]),)
 
     def contraction(self, phiL, phiR, Oinv):
         # the contractions of the Nambu modes a, without pairing in this basis
-        G = phiR[0] @ Oinv[0] @ _mH(phiL[0])
+        G = phiR[0] @ Oinv[0] @ phiL[0].mT.conj()
         C = contraction_matrix(G, transposed=True)
         return C[..., self._perm, :][..., :, self._perm]
 
@@ -316,7 +316,7 @@ class HFBBackend(Backend):
 
     def contraction(self, phiL, phiR, Oinv):
         M = self.nmodes
-        P = phiR[0] @ Oinv[0] @ _mH(phiL[0])
+        P = phiR[0] @ Oinv[0] @ phiL[0].mT.conj()
         sx = jnp.roll(jnp.eye(2 * M, dtype=P.dtype), M, axis=0)
         return sx - jnp.roll(P, M, axis=-2)
 
@@ -378,8 +378,8 @@ class HFBBackend(Backend):
         def overlap_sign(XL, YL, sL, W):
             # phase of <T(W_L)|T(W)> = sM Pf(N) / (det X conj(det X_L))
             X, Y = blocks(W)
-            XLh = _mH(XL)
-            parts = [_mT(X) @ Y, -_mT(X) @ XL.conj(), XLh @ X, -XLh @ YL.conj()]
+            XLh = XL.mT.conj()
+            parts = [X.mT @ Y, -X.mT @ XL.conj(), XLh @ X, -XLh @ YL.conj()]
             batch = jnp.broadcast_shapes(*(m.shape[:-2] for m in parts))
             a, b, c, d = (jnp.broadcast_to(m, batch + (M, M)) for m in parts)
             top = jnp.concatenate([a, b], axis=-1)

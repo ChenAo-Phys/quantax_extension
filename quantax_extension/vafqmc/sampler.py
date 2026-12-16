@@ -8,10 +8,10 @@ import jax.random as jr
 from jax import lax
 from jax.typing import ArrayLike
 import equinox as eqx
+import fermix
 from quantax.global_defs import get_subkeys
 from quantax.utils import shmap, to_distributed_array
 from .backend import Backend
-from .linalg import slogdet_inv
 from .model import Shared, slogdet_inv_blocks
 from .state import AFState
 
@@ -33,72 +33,6 @@ class AFSamples:
     @property
     def nsamples(self) -> int:
         return self.fields.shape[0]
-
-
-def _det_adj4(R: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Determinant and adjugate of a batch of 4x4 matrices, by the Laplace
-    expansion in the 2x2 minors ``s`` of the first two rows and ``c`` of the last
-    two rows."""
-    a = [[R[..., i, j] for j in range(4)] for i in range(4)]
-    s0 = a[0][0] * a[1][1] - a[1][0] * a[0][1]
-    s1 = a[0][0] * a[1][2] - a[1][0] * a[0][2]
-    s2 = a[0][0] * a[1][3] - a[1][0] * a[0][3]
-    s3 = a[0][1] * a[1][2] - a[1][1] * a[0][2]
-    s4 = a[0][1] * a[1][3] - a[1][1] * a[0][3]
-    s5 = a[0][2] * a[1][3] - a[1][2] * a[0][3]
-    c0 = a[2][0] * a[3][1] - a[3][0] * a[2][1]
-    c1 = a[2][0] * a[3][2] - a[3][0] * a[2][2]
-    c2 = a[2][0] * a[3][3] - a[3][0] * a[2][3]
-    c3 = a[2][1] * a[3][2] - a[3][1] * a[2][2]
-    c4 = a[2][1] * a[3][3] - a[3][1] * a[2][3]
-    c5 = a[2][2] * a[3][3] - a[3][2] * a[2][3]
-    det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
-    adj = [
-        [
-            a[1][1] * c5 - a[1][2] * c4 + a[1][3] * c3,
-            -a[0][1] * c5 + a[0][2] * c4 - a[0][3] * c3,
-            a[3][1] * s5 - a[3][2] * s4 + a[3][3] * s3,
-            -a[2][1] * s5 + a[2][2] * s4 - a[2][3] * s3,
-        ],
-        [
-            -a[1][0] * c5 + a[1][2] * c2 - a[1][3] * c1,
-            a[0][0] * c5 - a[0][2] * c2 + a[0][3] * c1,
-            -a[3][0] * s5 + a[3][2] * s2 - a[3][3] * s1,
-            a[2][0] * s5 - a[2][2] * s2 + a[2][3] * s1,
-        ],
-        [
-            a[1][0] * c4 - a[1][1] * c2 + a[1][3] * c0,
-            -a[0][0] * c4 + a[0][1] * c2 - a[0][3] * c0,
-            a[3][0] * s4 - a[3][1] * s2 + a[3][3] * s0,
-            -a[2][0] * s4 + a[2][1] * s2 - a[2][3] * s0,
-        ],
-        [
-            -a[1][0] * c3 + a[1][1] * c1 - a[1][2] * c0,
-            a[0][0] * c3 - a[0][1] * c1 + a[0][2] * c0,
-            -a[3][0] * s3 + a[3][1] * s1 - a[3][2] * s0,
-            a[2][0] * s3 - a[2][1] * s1 + a[2][2] * s0,
-        ],
-    ]
-    return det, jnp.stack([jnp.stack(row, -1) for row in adj], -2)
-
-
-def _small_det_inv(R: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Determinant and inverse of a batch of small matrices ``(..., r, r)``, in
-    closed form for ``r`` = 1, 2 and 4 (the ranks of the backends), so that they
-    fuse with the surrounding elementwise operations instead of calling LU
-    factorisations."""
-    r = R.shape[-1]
-    if r == 1:
-        return R[..., 0, 0], 1 / R
-    if r == 2:
-        a, b, c, d = R[..., 0, 0], R[..., 0, 1], R[..., 1, 0], R[..., 1, 1]
-        det = a * d - b * c
-        adj = jnp.stack([jnp.stack([d, -b], -1), jnp.stack([-c, a], -1)], -2)
-        return det, adj / det[..., None, None]
-    if r == 4:
-        det, adj = _det_adj4(R)
-        return det, adj / det[..., None, None]
-    return jnp.linalg.det(R), jnp.linalg.inv(R)
 
 
 def _small_matmul(a: jax.Array, b: jax.Array) -> jax.Array:
@@ -246,13 +180,17 @@ def _flip_block(
             d = delta[:, m].astype(Gb.dtype)  # (b, r)
             col = Gb[:, :, sl]  # (b, k r, r)
             row = d[:, :, None] * Gb[:, sl, :]  # D Gamma[sl, :], (b, r, k r)
-            ratio, Rinv = _small_det_inv(jnp.eye(r, dtype=Gb.dtype) + row[:, :, sl])
+            # (b, r, r) with r = 1, 2 or 4: fermix uses the explicit formula for
+            # r <= 2 and one single-tile kernel on CUDA for r = 4
+            R = jnp.eye(r, dtype=Gb.dtype) + row[:, :, sl]
+            ratio, Rinv = fermix.det(R, return_inv=True)
             logp = logp + backend.power * jnp.log(jnp.abs(ratio))
             updates.append((col, _small_matmul(Rinv, row)))
         accept = logu[:, m] < logp
         accepts.append(accept)
         # Gamma -> Gamma - Gamma[:, sl] (1 + D Gamma[sl, sl])^-1 D Gamma[sl, :]
-        # the mask is on the factor with R^-1, which is not finite when det R = 0
+        # the mask is on the small factor with R^-1 (zero when det R = 0, a flip
+        # that is never accepted)
         for b, (col, row) in enumerate(updates):
             row = jnp.where(accept[:, None, None], row, 0)
             G[b] = G[b] - _small_matmul(col, row)
@@ -263,7 +201,7 @@ def _flip_block(
         d = jnp.where(accept[..., None], deltas[blk], 0.0)
         d = d.reshape(d.shape[0], -1).astype(Oinv[blk].dtype)  # (b, k r)
         M = jnp.eye(d.shape[1], dtype=d.dtype) + d[:, :, None] * G0[blk]
-        _, _, Minv = slogdet_inv(M)
+        _, _, Minv = fermix.slogdet(M, return_inv=True)
         # -X with X = M^-1 D B; the sign is on the small factor, so that the update
         # is a sum that can be fused into the GEMM
         Xneg = Minv @ (-d[:, :, None] * B[blk])

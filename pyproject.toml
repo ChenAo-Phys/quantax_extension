@@ -42,9 +42,6 @@ include = ["quantax_extension*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# The tests run on CPU, where fermix falls back to its generic jax.numpy path
-# and warns about it on every call; the warning carries no information there.
-filterwarnings = ["ignore::fermix.FermixFallbackWarning"]
 
 [tool.black]
 target-version = ["py311", "py312", "py313"]
