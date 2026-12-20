@@ -231,9 +231,11 @@ def test_sweep_of_twists_matches_single_twists(case):
 
 
 @pytest.mark.parametrize("case", ["det", "bcs", "hfb"])
-def test_gradient_is_the_average_over_twists(case):
-    """Energy, particle number and gradient of a batch of twists are the averages
-    of those of the twists, each with its own ratio estimate."""
+def test_gradient_of_a_batch_of_twists(case):
+    """The optimizers give all twists one average sign: energy and particle number
+    are the ratios of the averages over the twists, which weight the estimates of
+    the single twists by their signs, and the gradient is the one of this energy,
+    here from the derivatives of the models of the single twists."""
     state = vaq.AFState(build_twisted(case, TWISTS))
     optimizer = vaq.SR(state)
     nper = 32
@@ -241,34 +243,44 @@ def test_gradient_is_the_average_over_twists(case):
     samples = vaq.AFSamples(x)
     g = optimizer._gradient(samples)
     T = len(TWISTS)
+    assert samples.sign is not None and samples.eloc is not None
+    S, e = np.asarray(samples.sign), np.asarray(samples.eloc)
+    a, p = _cotangents(samples.sign, samples.eloc, T)
 
-    energies, errors, signs, numbers, grads = [], [], [], [], []
+    energies, signs, numbers, dlogw, explicit = [], [], [], [], 0.0
     for t, theta in enumerate(TWISTS):
+        sl = slice(t * nper, (t + 1) * nper)
         single = vaq.AFState(build_twisted(case, float(theta[0])))
         opt = vaq.SR(single)
-        grads.append(np.asarray(opt._gradient(x[t * nper : (t + 1) * nper]).grad))
+        opt._gradient(x[sl])
         energies.append(_number(opt.energy))
-        errors.append(_number(opt.energy_error))
         signs.append(_number(opt.sign))
         numbers.append(_number(opt.particle_number))
+        dl, part = single.jacobian(x[sl], a[sl], p[sl])
+        dlogw.append(np.asarray(dl) - np.mean(dl, axis=0))
+        explicit = explicit + np.asarray(part)
+    signs = np.array(signs)
     energy = _number(optimizer.energy)
-    assert np.isclose(energy, np.mean(energies))
-    error = _number(optimizer.energy_error)
-    assert np.isclose(error, np.sqrt(np.sum(np.square(errors))) / T)
-    assert np.isclose(_number(optimizer.sign), np.mean(signs))
-    assert np.isclose(_number(optimizer.particle_number), np.mean(numbers))
-    assert np.allclose(g.grad, np.mean(grads, axis=0), rtol=1e-7, atol=1e-9)
-    assert np.abs(g.grad).max() > 1e-2
+    assert np.isclose(energy, signs @ energies / signs.sum())
+    # not the average of the twists, whose signs differ
+    assert abs(energy - np.mean(energies)) > 1e-6
+    assert np.isclose(_number(optimizer.sign), signs.mean())
+    assert np.isclose(_number(optimizer.particle_number), signs @ numbers / signs.sum())
+
+    est = vaq.reweighted_mean(samples.sign, samples.eloc, T, common_sign=True)
+    assert np.isclose(est.mean, energy)
+    assert np.isclose(est.error, _number(optimizer.energy_error))
+    # the same mean as one ratio of all samples
+    assert np.isclose(vaq.reweighted_mean(samples.sign, samples.eloc).mean, energy)
 
     # the derivatives of log|W| are centred for every twist
-    obar = np.asarray(g.obar).reshape(T, nper, -1)
-    assert np.allclose(obar.sum(axis=1), 0, atol=1e-10)
-    assert samples.sign is not None and samples.eloc is not None
-    est = vaq.reweighted_mean(samples.sign, samples.eloc, T)
-    assert np.isclose(est.mean, energy)
-    # one ratio of all samples weights the twists by their signs
-    pooled = vaq.reweighted_mean(samples.sign, samples.eloc)
-    assert abs(float(pooled.mean) - energy) > 1e-6
+    centred = np.concatenate(dlogw)
+    scale = np.sqrt(nper / ((nper - 1) * len(x)))
+    assert np.allclose(g.obar, scale * centred, rtol=1e-7, atol=1e-9)
+    weights = np.real(S * (e - energy)) / signs.mean()
+    grad = explicit + nper / (nper - 1) * np.mean(weights[:, None] * centred, axis=0)
+    assert np.allclose(g.grad, grad, rtol=1e-7, atol=1e-9)
+    assert np.abs(g.grad).max() > 1e-2
     step = np.asarray(optimizer.get_step(samples))
     assert np.all(np.isfinite(step)) and np.asarray(g.grad) @ step > 0
 
@@ -300,11 +312,11 @@ def test_sampled_twist_average_matches_exact(case):
 @pytest.mark.parametrize("ntwist", [None, 4])
 @pytest.mark.parametrize("twisted", [False, True])
 def test_energy_gradient_is_the_stated_formula(ntwist, twisted):
-    """`_cotangents` and `_energy_gradient` against the gradient written out for
-    every twist: with D = <Re S> and E = <Re S e> / D over the n samples of a twist,
+    """`_cotangents` and `_energy_gradient` against the gradient written out: with
+    D = <Re S> and E = <Re S e> / D over all samples, whatever their twists,
     dE = <Re{S [de + (e - E) i dphi]}> / D + n / (n - 1) <Re{S (e - E)} dl_c> / D,
-    where dl_c is dlog|W| centred over the twist and n / (n - 1) makes the
-    covariance of the centred samples unbiased."""
+    where dl_c is dlog|W| centred over the n samples of its twist and n / (n - 1)
+    makes the covariance of the centred samples unbiased."""
     rng = np.random.default_rng(3)
     T, n, P = ntwist or 1, 16, 5
     N = T * n
@@ -318,6 +330,8 @@ def test_energy_gradient_is_the_stated_formula(ntwist, twisted):
         e = rng.standard_normal(N) + 0j
         de = rng.standard_normal((N, P)) + 0j
         dphi = np.zeros((N, P))
+    # the twists differ in energy
+    e = e + np.repeat(2.0 * np.arange(T), n)
     dl = rng.standard_normal((N, P))
     if not twisted:
         S, e, de = np.real(S), np.real(e), np.real(de)
@@ -327,45 +341,147 @@ def test_energy_gradient_is_the_stated_formula(ntwist, twisted):
     explicit = np.real(a[:, None] * de).sum(0) + (p[:, None] * dphi).sum(0)
     g = _energy_gradient(S, e, dl, explicit, ntwist)
 
-    energies, grads = [], []
-    for t in range(T):
-        sl = slice(t * n, (t + 1) * n)
-        D = np.mean(np.real(S[sl]))
-        E = np.mean(np.real(S[sl] * e[sl])) / D
-        w = (S[sl] * (e[sl] - E))[:, None]
-        first = np.mean(np.real(S[sl, None] * de[sl] + 1j * w * dphi[sl]), axis=0)
-        centred = dl[sl] - dl[sl].mean(axis=0)
-        second = n / (n - 1) * np.mean(np.real(w) * centred, axis=0)
-        energies.append(E)
-        grads.append((first + second) / D)
-    assert np.isclose(g.estimate.mean, np.mean(energies))
-    assert np.allclose(g.grad, np.mean(grads, axis=0), rtol=1e-12, atol=1e-12)
+    D = np.mean(np.real(S))
+    E = np.mean(np.real(S * e)) / D
+    w = (S * (e - E))[:, None]
+    first = np.mean(np.real(S[:, None] * de + 1j * w * dphi), axis=0)
+    by_twist = dl.reshape(T, n, P)
+    centred = (by_twist - by_twist.mean(axis=1, keepdims=True)).reshape(N, P)
+    second = n / (n - 1) * np.mean(np.real(w) * centred, axis=0)
+    assert np.isclose(g.estimate.mean, E) and np.isclose(g.estimate.sign, D)
+    assert np.allclose(g.grad, (first + second) / D, rtol=1e-12, atol=1e-12)
     # the same normalisation in the matrix of the stochastic reconfiguration
-    F = np.zeros((P, P))
-    for t in range(T):
-        centred = dl[t * n : (t + 1) * n] - dl[t * n : (t + 1) * n].mean(axis=0)
-        F += centred.T @ centred / (n - 1) / T
+    F = centred.T @ centred / ((n - 1) * T)
     assert np.allclose(np.asarray(g.obar).T @ np.asarray(g.obar), F)
 
+    # Constant local energies have no gradient, whatever the signs of the twists.
+    const = np.full(N, -7.0) + (0j if twisted else 0.0)
+    a, p = (np.asarray(v) for v in _cotangents(jnp.asarray(S), const, ntwist))
+    assert np.allclose(p, 0, atol=1e-14)
+    g = _energy_gradient(S, const, dl, np.zeros(P), ntwist)
+    assert np.isclose(g.estimate.mean, -7.0) and g.estimate.error < 1e-12
+    assert np.allclose(g.grad, 0, atol=1e-12)
 
-def test_sampled_gradient_matches_finite_differences():
+
+def test_reweighted_mean_with_a_common_sign():
+    """One average sign for all twists: the ratio of the averages over the twists,
+    which weights the twists by their signs, with the error of independent samples
+    of every twist."""
+    rng = np.random.default_rng(5)
+    T, n = 6, 8
+    S = np.exp(1j * rng.uniform(-1.3, 1.3, (T, n)))
+    o = rng.standard_normal((T, n)) + 1j * rng.standard_normal((T, n))
+    o = o + 3.0 * np.arange(T)[:, None]
+    est = vaq.reweighted_mean(S.ravel(), o.ravel(), T, common_sign=True)
+    D = np.real(S).mean(axis=1)
+    E = (S * o).real.mean(axis=1) / D
+    mean = D @ E / D.sum()
+    assert np.isclose(est.mean, mean) and np.isclose(est.sign, D.mean())
+    # the default is the average of the ratios of the twists
+    default = vaq.reweighted_mean(S.ravel(), o.ravel(), T)
+    assert np.isclose(default.mean, E.mean()) and np.isclose(default.sign, D.mean())
+    assert abs(E.mean() - mean) > 1e-2
+
+    # every twist adds the variance of the mean of its residuals
+    resid = (S * o).real - mean * np.real(S)
+    variances = resid.var(axis=1, ddof=1) / n
+    assert np.isclose(est.error, np.sqrt(variances.sum()) / (T * D.mean()))
+    # One ratio of all samples has the same mean, and takes the differences between
+    # the twists for a statistical error.
+    pooled = vaq.reweighted_mean(S.ravel(), o.ravel())
+    assert np.isclose(pooled.mean, mean) and pooled.error > 1.5 * est.error
+
+    # no difference without a batch of twists
+    one = vaq.reweighted_mean(S[0], o[0], common_sign=True)
+    ref = vaq.reweighted_mean(S[0], o[0])
+    assert np.allclose(np.asarray(one), np.asarray(ref), rtol=1e-12)
+
+    # The signs of one twist cancel: its own ratio is not defined.
+    S[0] = np.tile([1.0, -1.0], n // 2)
+    assert not np.isfinite(vaq.reweighted_mean(S.ravel(), o.ravel(), T).mean)
+    est = vaq.reweighted_mean(S.ravel(), o.ravel(), T, common_sign=True)
+    assert np.isclose(est.mean, (S * o).real.mean() / np.real(S).mean())
+    assert np.isfinite(est.error)
+
+
+def test_common_sign_with_two_samples_per_twist():
+    """Energy, error and gradient of the optimizers for 2 samples per twist, the
+    case the common sign is made for: samples of a distribution with known
+    moments, whose signs and energies depend on the twist. Averages over many
+    twists give the ratio of the averages and its gradient, where the ratios of
+    the single twists are not defined."""
+    rng = np.random.default_rng(11)
+    T, n, K = 4096, 2, 64
+    b, h, k = 0.5, 0.7, 0.5
+    # The energies of the twists are large, and correlated with their signs.
+    c = rng.uniform(-1, 1, T)
+    E_t = -20.0 + c
+    D_t = 0.5 + 0.2 * c + rng.uniform(-0.1, 0.1, T)
+    D = D_t.mean()
+    E = D_t @ E_t / D_t.sum()
+    assert abs(E - E_t.mean()) > 0.1
+    # S = +-1 with average D_t, O = z + b S, e = E_t + h z + k z':
+    # Cov(S, O) = b (1 - D_t^2) and Cov(S e, O) = E_t b (1 - D_t^2) + h D_t
+    exact_grad = h + b * np.mean((E_t - E) * (1 - D_t**2)) / D
+    assert abs(exact_grad - h) > 0.02
+
+    energies, errors, grads = [], [], []
+    for _ in range(K):
+        S = np.where(rng.random((T, n)) < (1 + D_t[:, None]) / 2, 1.0, -1.0)
+        z, z2 = rng.standard_normal((2, T, n))
+        O = (z + b * S).reshape(-1, 1)
+        e = E_t[:, None] + h * z + k * z2
+        g = _energy_gradient(S.ravel(), e.ravel(), O, np.zeros(1), T)
+        energies.append(float(g.estimate.mean))
+        errors.append(float(g.estimate.error))
+        grads.append(float(g.grad[0]))
+        # the signs of both samples cancel for many twists
+        assert not np.isfinite(vaq.reweighted_mean(S.ravel(), e.ravel(), T).mean)
+
+    def stats(values):
+        return np.mean(values), np.std(values, ddof=1) / np.sqrt(K)
+
+    mean, error = stats(energies)
+    assert abs(mean - E) < 5 * error and error < 5e-3, (mean, E)
+    # the estimated error is the spread of the estimates
+    spread = np.std(energies, ddof=1)
+    assert abs(np.sqrt(np.mean(np.square(errors))) / spread - 1) < 0.3
+    mean, error = stats(grads)
+    assert abs(mean - exact_grad) < 5 * error and error < 0.02, (mean, exact_grad)
+
+
+@pytest.mark.parametrize("case, tau", [("bcs", 0.6), ("det", 2.0)])
+def test_sampled_gradient_matches_finite_differences(case, tau):
     """The gradient of the optimizers for a batch of twists, from samples, against
-    finite differences of the exact twist-averaged energy."""
-    tau, eps = 0.6, 1e-5
-    state = vaq.AFState(build_twisted("bcs", TWISTS, tau=tau))
+    finite differences of the exact energy with a common sign of the twists: the
+    ratio of the averages over the twists of <Re S e> and of <Re S>."""
+    eps = 1e-5
+    state = vaq.AFState(build_twisted(case, TWISTS, tau=tau))
     theta = np.asarray(state.get_params_flatten())
-    fd = np.zeros_like(theta)
-    for twist in TWISTS:
-        single = vaq.AFState(build_twisted("bcs", float(twist[0]), tau=tau))
-        for k in range(theta.size):
-            d = np.zeros_like(theta)
-            d[k] = eps
-            single.set_params_flatten(jnp.asarray(theta + d))
-            Ep = exact_energy(single.model)
-            single.set_params_flatten(jnp.asarray(theta - d))
-            fd[k] += (Ep - exact_energy(single.model)) / (2 * eps) / len(TWISTS)
+    singles = [
+        vaq.AFState(build_twisted(case, float(twist[0]), tau=tau)) for twist in TWISTS
+    ]
 
-    optimizer = vaq.Adam(state)
+    def averages(params):
+        """<Re S e> and <Re S> of every twist, exactly."""
+        num, den = [], []
+        for single in singles:
+            single.set_params_flatten(jnp.asarray(params))
+            _, _, W, e = exact(single.model)
+            num.append(np.sum(W * e).real / np.sum(np.abs(W)))
+            den.append(np.sum(W).real / np.sum(np.abs(W)))
+        return np.array(num), np.array(den)
+
+    fd, fd_twists = np.zeros_like(theta), np.zeros_like(theta)
+    for k in range(theta.size):
+        d = np.zeros_like(theta)
+        d[k] = eps
+        (Np, Dp), (Nm, Dm) = averages(theta + d), averages(theta - d)
+        fd[k] = (Np.sum() / Dp.sum() - Nm.sum() / Dm.sum()) / (2 * eps)
+        # the gradient of the average of the energies of the twists
+        fd_twists[k] = np.mean(Np / Dp - Nm / Dm) / (2 * eps)
+
+    optimizer = vaq.SR(state)
     grads = []
     for seed in range(6):
         qtx.set_random_seed(seed)
@@ -376,6 +492,12 @@ def test_sampled_gradient_matches_finite_differences():
     assert np.abs(fd).max() > 0.1
     assert np.all(np.abs(mean - fd) < 5 * error + 2e-3), (mean, fd, error)
     assert np.max(error) < 0.05 * np.abs(fd).max()
+    if case == "det":
+        # The average signs of these twists go from 1 to 0.74, so the average of
+        # the energies of the twists has another gradient.
+        k = np.argmax(np.abs(fd - fd_twists))
+        assert abs(fd[k] - fd_twists[k]) > 0.05
+        assert abs(mean[k] - fd_twists[k]) > 10 * error[k], (mean, fd_twists, error)
 
 
 def test_sampler_with_two_twists_per_device():
@@ -470,7 +592,7 @@ def test_changing_twists_does_not_recompile(case):
         with jax.log_compiles():
             state = vaq.AFState(build_twisted(case, TWISTS, tau=0.6))
             sampler = vaq.AFSampler(state, len(TWISTS) * 16, thermal_sweeps=2)
-            optimizer = vaq.Adam(state)
+            optimizer = vaq.SR(state)
 
             def step(new_inputs=True):
                 if new_inputs:

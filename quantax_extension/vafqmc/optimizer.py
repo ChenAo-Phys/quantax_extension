@@ -13,12 +13,13 @@ from .state import AFState
 class Estimate(NamedTuple):
     """A sign-reweighted Monte Carlo estimate."""
 
-    #: The mean :math:`\langle S O \rangle / \langle S \rangle`, averaged over the
-    #: twists of a batch of twists.
+    #: The mean :math:`\langle S O \rangle / \langle S \rangle`. For a batch of
+    #: twists, the average over the twists of the ratios of the twists, or the
+    #: ratio of the averages over the twists with a common sign.
     mean: jax.Array
     #: The statistical error of the mean, assuming independent samples.
     error: jax.Array
-    #: The average sign :math:`\langle S \rangle`.
+    #: The average sign :math:`\langle S \rangle`, averaged over the twists.
     sign: jax.Array
 
 
@@ -28,18 +29,31 @@ def _by_twist(a: jax.Array, ntwist: int | None) -> jax.Array:
     return a.reshape(1 if ntwist is None else ntwist, -1, *a.shape[1:])
 
 
-def _ratios(sign: jax.Array, oloc: jax.Array, ntwist: int | None):
+def _ratios(
+    sign: jax.Array, oloc: jax.Array, ntwist: int | None, common_sign: bool = False
+):
     """``(S, Sbar, means)`` by twist: the real part of the signs, their average and
-    the ratio estimate of every twist."""
+    the ratio estimate of every twist. With ``common_sign``, the average sign of
+    all samples stands for the one of every twist, and ``means`` holds the ratio
+    of all samples for every twist. The numerator of one twist over the common
+    sign is not used as the estimate of the twist: it is not constant for constant
+    ``oloc``, which the gradient relies on.
+    """
     S = _by_twist(jnp.real(sign), ntwist)
     Sbar = jnp.mean(S, axis=1)
-    means = jnp.mean(_by_twist(jnp.real(sign * oloc), ntwist), axis=1) / Sbar
-    return S, Sbar, means
+    num = jnp.mean(_by_twist(jnp.real(sign * oloc), ntwist), axis=1)
+    if common_sign:
+        Sbar = jnp.broadcast_to(jnp.mean(Sbar), Sbar.shape)
+        num = jnp.broadcast_to(jnp.mean(num), num.shape)
+    return S, Sbar, num / Sbar
 
 
-@partial(jax.jit, static_argnames="ntwist")
+@partial(jax.jit, static_argnames=("ntwist", "common_sign"))
 def reweighted_mean(
-    sign: jax.Array, oloc: jax.Array, ntwist: int | None = None
+    sign: jax.Array,
+    oloc: jax.Array,
+    ntwist: int | None = None,
+    common_sign: bool = False,
 ) -> Estimate:
     r"""
     The ratio estimator
@@ -57,9 +71,23 @@ def reweighted_mean(
         sweeps along a second axis and flatten, not one sweep after the other.
         The ratio of a twist has a bias of the order of the inverse number of its
         samples, which the average over the twists doesn't reduce.
+    :param common_sign:
+        Whether the twists share one average sign, the one of all samples, as the
+        optimizers assume. The result is then the ratio of the averages over the
+        twists, :math:`\sum_t D_t E_t / \sum_t D_t` with the average signs
+        :math:`D_t` and the energies :math:`E_t` of the twists. Its bias and its
+        error decrease with the number of all samples, so a few samples per twist
+        are enough, but it weights the twists by their average signs: it differs
+        from the average over the twists by the covariance of :math:`D_t` and
+        :math:`E_t` over the twists, divided by the average sign. Keep the default
+        for measurements. It makes no difference without a batch of twists.
     """
-    S, Sbar, means = _ratios(sign, oloc, ntwist)
+    S, Sbar, means = _ratios(sign, oloc, ntwist, common_sign)
     resid = _by_twist(jnp.real(sign * oloc), ntwist) - means[:, None] * S
+    if common_sign:
+        # The residuals of a twist don't add up to zero: the twists differ in
+        # their means, which is not a statistical error.
+        resid = resid - jnp.mean(resid, axis=1, keepdims=True)
     # the residuals are taken around the mean of the same samples
     nper = S.shape[1]
     variances = jnp.sum(resid**2, axis=1) / (nper * max(nper - 1, 1) * Sbar**2)
@@ -90,7 +118,7 @@ def _cotangents(sign: jax.Array, eloc: jax.Array, ntwist: int | None):
     """The weights ``(a, p)`` of the derivatives of the local energies and of the
     phases of the weights in the energy gradient, see `_energy_gradient` and
     `~quantax_extension.vafqmc.AFState.jacobian`."""
-    _, Sbar, means = _ratios(sign, eloc, ntwist)
+    _, Sbar, means = _ratios(sign, eloc, ntwist, common_sign=True)
     norm = sign.size * Sbar[:, None]
     S, e = _by_twist(sign, ntwist), _by_twist(eloc, ntwist)
     a = S / norm
@@ -116,9 +144,17 @@ def _energy_gradient(sign, eloc, dlogw, explicit, ntwist=None) -> _Gradient:
     of `~quantax_extension.vafqmc.AFState.jacobian` with the weights of
     `_cotangents`; the phase of a real weight has no derivative.
 
-    With a batch of twists, the energy is the average of the energies of the
-    twists, each with its own ratio, and :math:`\partial \log |W|` is centred for
-    every twist, as every twist has its own sampling distribution.
+    With a batch of twists, the twists share one average sign, the one of all
+    samples (``common_sign`` of `reweighted_mean`). The few samples of one twist
+    give a poor estimate of its own average sign, which is a denominator and can
+    even vanish, and the average sign is assumed to depend little on the twist.
+    The energy is then the ratio of the averages over the twists,
+    :math:`\sum_t D_t E_t / \sum_t D_t` with the average signs :math:`D_t` and the
+    energies :math:`E_t` of the twists, and the formula above is its gradient
+    with the averages taken over all samples: :math:`E` is this energy for every
+    twist, so the gradient still vanishes for constant local energies. Only
+    :math:`\partial \log |W|` is centred for every twist, as every twist has its
+    own sampling distribution.
 
     The covariance of :math:`n` samples centred by their own mean is
     :math:`1 - 1/n` times the true one. This matters for a batch of twists, where
@@ -126,8 +162,8 @@ def _energy_gradient(sign, eloc, dlogw, explicit, ntwist=None) -> _Gradient:
     the bias, so :math:`\bar O` and :math:`\bar\epsilon` carry the factor
     :math:`\sqrt{n / (n - 1)}`, which corrects both the gradient and :math:`F`.
     """
-    est = reweighted_mean(sign, eloc, ntwist)
-    S, Sbar, means = _ratios(sign, eloc, ntwist)
+    est = reweighted_mean(sign, eloc, ntwist, common_sign=True)
+    S, Sbar, means = _ratios(sign, eloc, ntwist, common_sign=True)
     nsamples, nper = sign.size, S.shape[1]
     scale = jnp.sqrt(nper / (max(nper - 1, 1) * nsamples))
     resid = jnp.real(
@@ -161,7 +197,10 @@ class _Optimizer:
     @property
     def energy(self) -> float | None:
         r"""Energy of the last step, the one of :math:`H - \mu N` for a model with
-        a chemical potential."""
+        a chemical potential. With a batch of twists, the estimate with the common
+        sign of `reweighted_mean`, which weights the twists by their average
+        signs: measure the average over the twists with the default of
+        `reweighted_mean`, on more samples per twist."""
         return None if self._estimate is None else float(self._estimate.mean)
 
     @property
@@ -171,13 +210,14 @@ class _Optimizer:
 
     @property
     def sign(self) -> float | None:
-        """Average sign of the last step."""
+        """Average sign of the last step, averaged over the twists."""
         return None if self._estimate is None else float(self._estimate.sign)
 
     @property
     def particle_number(self) -> float | None:
         """Particle number of the last step: the fixed number of a backend that
-        conserves it, and the estimate from the samples otherwise."""
+        conserves it, and the estimate from the samples otherwise, with the same
+        common sign of the twists as the energy."""
         fixed = self._state.model.backend.nparticles
         if fixed is not None:
             return float(fixed)
@@ -204,7 +244,7 @@ class _Optimizer:
             # the particle number comes from the contractions of the local energy
             sign, _, eloc, nloc = state.measure(samples.fields, return_number=True)
             samples.nloc = nloc
-            self._number = reweighted_mean(sign, nloc, ntwist)
+            self._number = reweighted_mean(sign, nloc, ntwist, common_sign=True)
         else:
             sign, _, eloc = state.measure(samples.fields)
         samples.sign, samples.eloc = sign, eloc

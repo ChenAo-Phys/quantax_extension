@@ -147,7 +147,7 @@ for it in range(80):
 
 Give the Hamiltonian and the mean-field terms without a twist, on a periodic lattice, and pass the angles as `twist`. The phases follow the complex hoppings of `quantax.operator.Hubbard`: a twist `theta` along an axis of `L` cells is the hopping `t * exp(1j * theta / L)` of spin-up fermions along it, and its conjugate for spin-down. All backends work with a twist. The weights become complex, so each step takes a few times the time and memory of the real case.
 
-A batch of twists of shape `(ntwist, ndim)` gives twist-averaged boundary conditions. The chains are ordered by twist, with `nsamples / ntwist` chains for each, and the optimizers minimize the average of the energies of the twists:
+For twist averaging, pass a batch of twists of shape `(ntwist, ndim)`. Each twist gets `nsamples / ntwist` chains:
 
 ```python
 import numpy as np
@@ -170,13 +170,11 @@ for it in range(100):
     print(it, optimizer.energy / 16, "+-", optimizer.energy_error / 16)
 ```
 
-- After every parameter update, the reference state and the propagators of a twist are diagonalised once for all sweeps and measurements, whatever the number of chains of the twist, and once more with their derivatives for the gradient.
-- With a twist the matrices and the weights are complex, which costs a few times the time and memory of the real case. The energy is still real: `sign` is the phase of the weight, and the estimators use its real part. With opposite angles for the two spins, the weights are complex at half filling as well, where they are positive without twist.
-- The energy of every twist is its own ratio estimate, `vaq.reweighted_mean(sign, eloc, ntwist)`, with a bias of the order of the inverse number of chains of the twist. Use enough chains per twist; 2 is the minimum.
-- `state.twist = new_twists` changes the twists without recompiling, e.g. to draw new random twists. The shape has to stay the same. The chains continue from the fields of the old twists, so sweep a few times before the next samples, e.g. `sampler.sweep(5)`.
-- With several devices, the number of twists has to be a multiple of the number of devices.
-- The gradient differentiates the propagators of every twist, so its time grows with the number of twists times the number of projector parameters: on the 16x16 stripe with 2048 chains on an A100, 2.3 s for one twist and 5.4 s for 64. These derivatives are held for `max_parallel / chains per twist` twists at a time, each the number of projector parameters times the size of the propagators. Set `max_parallel` for large lattices: without it, all twists of a device are handled at once.
-- A twist along an axis needs unique nearest neighbors along it: it is not defined for an axis of 2 cells. Angles along open axes have to be 0.
+- The optimizers divide by the average sign of all chains instead of each twist's own sign, so a few chains per twist are enough (at least 2). For the final twist-averaged energy, use `vaq.reweighted_mean(sign, eloc, ntwist)` on many samples per twist: stack the `sign` and `eloc` of several `state.measure` calls along a second axis, then flatten.
+- `state.twist = new_twists` replaces the twists without recompiling, as long as the shape stays the same. Sweep a few times before taking new samples.
+- With several devices, `ntwist` has to be a multiple of the number of devices.
+- The gradient time grows with the number of twists. On large lattices, set `max_parallel` of `AFState` to bound its memory.
+- Angles along open axes have to be 0, and an axis of 2 cells can't be twisted.
 
 ### Examples
 
