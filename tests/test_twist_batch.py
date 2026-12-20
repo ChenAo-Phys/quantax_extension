@@ -1,7 +1,6 @@
 """A batch of twists: ``VAFQMC(..., twist=array of shape (ntwist, ndim))``. The
 samples are ordered by twist, and every twist is diagonalised once."""
 
-import inspect
 import logging
 import numpy as np
 import pytest
@@ -14,7 +13,8 @@ from quantax.sites import Sites
 from quantax_extension import vafqmc as vaq
 from quantax_extension.vafqmc.optimizer import _cotangents, _energy_gradient
 from quantax_extension.vafqmc.sampler import sweep_fields
-from _cases import build_twisted, chart_is_valid, exact_energy, hopping_matrix
+from _cases import SQUARE_SHELLS, build_twisted, chart_is_valid, exact, exact_energy
+from _cases import hopping_matrix, twisted_hubbard
 
 CASES = ["det", "det_mixing", "bcs", "hfb"]
 #: 4 twists, a multiple of the number of emulated devices
@@ -154,10 +154,10 @@ def test_twists_with_two_angles_on_a_grid(backend):
             single.backend, single.prepare(), x[sl], kd[sl], n, 4, 1
         )
         assert np.array_equal(swept[sl], chains)
-        if "twist" in inspect.signature(Hubbard).parameters:
-            H = Hubbard(4.0, [1.0, 0.3], [1, 2], twist=twist)
-            Kq = hopping_matrix(H, K.shape[-1]) - mu * np.eye(K.shape[-1])
-            assert np.allclose(K[t], Kq, atol=1e-13)
+        # on the lattice of `single`, which is the one of all twists
+        H = twisted_hubbard(4.0, [1.0, 0.3], SQUARE_SHELLS, twist)
+        Kq = hopping_matrix(H, K.shape[-1]) - mu * np.eye(K.shape[-1])
+        assert np.allclose(K[t], Kq, atol=1e-13)
     assert np.allclose(out[5], explicit, rtol=1e-8, atol=1e-8)
 
 

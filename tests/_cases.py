@@ -161,6 +161,28 @@ def chart_is_valid(model: vaq.VAFQMC, chart=None) -> bool:
     return True
 
 
+#: The lattice vectors of the bonds of the first two neighbor shells of a square
+#: lattice, as `twisted_hubbard` takes them.
+SQUARE_SHELLS = [[[1, 0], [0, 1]], [[1, 1], [1, -1]]]
+
+
+def twisted_hubbard(U: float, t, directions, twist):
+    """The Hubbard Hamiltonian of quantax with twisted boundary conditions, which
+    quantax writes as complex hoppings along the directions of the bonds: ``t[n]``
+    on the bonds along the lattice vectors ``directions[n]``, each times the phase
+    ``exp(i sum_a twist_a d_a / L_a)`` of the twist spread over a bond ``d`` of a
+    lattice of extent ``L``. Without twist this is ``Hubbard(U, t, shells)`` if
+    ``directions[n]`` are the bonds of the n'th shell."""
+    extent = np.asarray(qtx.get_lattice().shape[1:])
+    twist = np.broadcast_to(np.asarray(twist, dtype=float), extent.shape)
+    amplitudes, bonds = [], []
+    for tn, shell in zip(t, directions):
+        for d in shell:
+            amplitudes.append(tn * np.exp(1j * np.sum(twist * np.asarray(d) / extent)))
+            bonds.append(list(d))
+    return Hubbard(U, amplitudes, bonds)
+
+
 def hopping_matrix(operator, M: int) -> np.ndarray:
     """The one-body matrix of the hoppings of an operator, with complex amplitudes
     as in the twisted Hamiltonians of quantax, which `parse_hubbard` rejects."""

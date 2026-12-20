@@ -91,13 +91,13 @@ class VAFQMC(eqx.Module):
 
     With ``twist``, the boundary conditions are twisted by the angles
     :math:`\theta`: all one-body matrices are multiplied elementwise by the phases
-    of `~quantax_extension.vafqmc.twist_phases`, the convention of
-    `quantax.operator.Hubbard`, which makes them and the weights complex. A batch
-    of twists of shape ``(ntwist, ndim)`` defines one ansatz per twist with the
-    same parameters. The field configurations are then ordered by twist, with the
-    same number of them for every twist, and the reference states and propagators
-    are computed once per twist. Like ``mu``, the twist is an input, see
-    `~quantax_extension.vafqmc.AFState.twist`.
+    of `~quantax_extension.vafqmc.twist_phases`, the convention of the complex
+    hoppings of `quantax.operator.Hubbard`, which makes them and the weights
+    complex. A batch of twists of shape ``(ntwist, ndim)`` defines one ansatz per
+    twist with the same parameters. The field configurations are then ordered by
+    twist, with the same number of them for every twist, and the reference states
+    and propagators are computed once per twist. Like ``mu``, the twist is an
+    input, see `~quantax_extension.vafqmc.AFState.twist`.
     """
 
     #: Mean-field Hamiltonian whose ground state is the reference state.
@@ -199,8 +199,9 @@ class VAFQMC(eqx.Module):
             twists the periodic axes; angles along open axes have to be 0.
             ``hamiltonian`` is given without twist on a periodic lattice. A
             spin-up fermion taken once around an axis picks up
-            :math:`e^{i \theta}` and a spin-down fermion its conjugate, as in
-            `quantax.operator.Hubbard`. The same phases multiply the parametrised
+            :math:`e^{i \theta}` and a spin-down fermion its conjugate, as for
+            the complex hoppings of `quantax.operator.Hubbard`, which are not
+            accepted in ``hamiltonian``. The same phases multiply the parametrised
             terms of ``reference`` and ``projector``, so these are given as
             without twist. Spin-flip terms and pairs of equal spins get no phase,
             see `~quantax_extension.vafqmc.twist_phases`: the ansatz with such

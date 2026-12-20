@@ -19,7 +19,6 @@ from quantax.sites import Sites
 
 def _reset_globals():
     qtx.set_random_seed(42)
-    # before the dtype, which a lattice with complex boundary conditions restricts
     Sites._SITES = None
     qtx.set_default_dtype(jax.numpy.float64)
     # The Identity / Z2Inversion symmetries are memoized module-level singletons

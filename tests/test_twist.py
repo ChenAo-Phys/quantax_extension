@@ -1,7 +1,6 @@
 """Twisted boundary conditions as an input of the model: ``VAFQMC(..., twist=...)``
 with one twist. Batches of twists are in ``test_twist_batch.py``."""
 
-import inspect
 from typing import Any
 import numpy as np
 import pytest
@@ -11,11 +10,11 @@ from quantax.operator import Hubbard
 from quantax.sites import Sites
 from quantax_extension import vafqmc as vaq
 from quantax_extension.vafqmc.hamiltonian import site_cells, twist_phases
-from _cases import build_twisted, exact, exact_energy, hopping_matrix, reference_vector
+from _cases import SQUARE_SHELLS, build_twisted, exact, exact_energy, hopping_matrix
+from _cases import reference_vector, twisted_hubbard
 
 CASES = ["det", "det_mixing", "bcs", "hfb"]
 THETA = 0.9
-quantax_has_twist = "twist" in inspect.signature(Hubbard).parameters
 
 
 def _chain_phases(L, theta):
@@ -30,28 +29,35 @@ def _chain_phases(L, theta):
     return np.block([[p, one], [one, p.conj()]]), np.block([[one, p], [p.conj(), one]])
 
 
+#: The lattice, the lattice vectors of the bonds of its first two neighbor shells,
+#: and the twist angles.
 LATTICES = {
-    "chain": (lambda f: qtx.sites.Chain(5, **f), [1, 2], [0.7]),
-    "grid": (lambda f: qtx.sites.Grid([4, 3], **f), [1, 2], [0.7, -1.3]),
+    "chain": (lambda f: qtx.sites.Chain(5, **f), [[[1]], [[2]]], [0.7]),
+    "grid": (lambda f: qtx.sites.Grid([4, 3], **f), SQUARE_SHELLS, [0.7, -1.3]),
     "anti-periodic": (
         lambda f: qtx.sites.Grid([6, 4], boundary=[1, -1], **f),
-        [1, 2],
+        SQUARE_SHELLS,
         [0.4, 2.2],
     ),
-    "triangular": (lambda f: qtx.sites.Triangular(5, **f), [1, 2], [0.3, 1.1]),
+    "triangular": (
+        lambda f: qtx.sites.Triangular(5, **f),
+        [[[1, 0], [0, 1], [-1, 1]], [[1, 1], [-1, 2], [-2, 1]]],
+        [0.3, 1.1],
+    ),
     "open axis": (
         lambda f: qtx.sites.Grid([8, 2], boundary=[1, 0], **f),
-        [1, 2],
+        SQUARE_SHELLS,
         [0.9, 0.0],
     ),
 }
 
 
-@pytest.mark.skipif(not quantax_has_twist, reason="quantax without twists")
 @pytest.mark.parametrize("name", list(LATTICES))
 def test_twist_phases_match_quantax(name):
-    """The phases reproduce the twisted Hubbard Hamiltonian of quantax."""
-    make, neighbors, theta = LATTICES[name]
+    """The phases reproduce the twisted Hubbard Hamiltonian of quantax, i.e. its
+    complex hoppings along the directions of the bonds."""
+    make, directions, theta = LATTICES[name]
+    neighbors = [1, 2]
     fermion: dict[str, Any] = dict(particle_type="spinful_fermion")
     lattice = make(fermion)
     M = 2 * lattice.Nsites
@@ -61,7 +67,8 @@ def test_twist_phases_match_quantax(name):
     extent = np.asarray(lattice.shape[1:])
     Ph, Pd = twist_phases(cells, extent, jnp.asarray(theta))
     K0 = hopping_matrix(Hubbard(4.0, t, neighbors), M)
-    K = hopping_matrix(Hubbard(4.0, t, neighbors, twist=theta), M)
+    # the phases have modulus 1: this also compares the bonds of the two operators
+    K = hopping_matrix(twisted_hubbard(4.0, t, directions, theta), M)
     assert np.abs(np.imag(K)).max() > 0.05
     assert np.allclose(K0 * np.asarray(Ph), K, atol=1e-13)
     # Hermitian phases for h, and the antisymmetry of Delta is kept

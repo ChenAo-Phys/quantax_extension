@@ -31,6 +31,10 @@ def test_rejects_unsupported_hamiltonians():
         vaq.parse_hubbard(Hubbard(-4.0))
     with pytest.raises(NotImplementedError, match="not part of a Hubbard"):
         vaq.parse_hubbard(Hubbard(4.0) + create_u(0) @ create_u(1))
+    # complex hoppings along the bonds are the twisted boundary conditions of
+    # quantax, which are an input of the model here
+    with pytest.raises(NotImplementedError, match="angles as `twist` of `VAFQMC`"):
+        vaq.parse_hubbard(Hubbard(4.0, np.exp(0.3j), [[1]]))
 
 
 @pytest.mark.parametrize(

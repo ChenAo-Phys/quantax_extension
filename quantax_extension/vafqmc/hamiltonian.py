@@ -48,7 +48,14 @@ class HubbardTerms:
 def _real(J: complex, what: str) -> float:
     J = complex(J)
     if abs(J.imag) > 1e-12 * max(1.0, abs(J.real)):
-        raise NotImplementedError(f"Complex {what} is not supported, got {J}.")
+        hint = ""
+        if what == "hopping":
+            # how quantax writes twisted boundary conditions
+            hint = (
+                " For twisted boundary conditions, give the Hamiltonian without "
+                "twist and pass the angles as `twist` of `VAFQMC`."
+            )
+        raise NotImplementedError(f"Complex {what} is not supported, got {J}.{hint}")
     return J.real
 
 
@@ -172,10 +179,11 @@ def twist_phases(
 ) -> tuple[jax.Array, jax.Array]:
     r"""
     The phases that twisted boundary conditions multiply onto the one-body
-    matrices, in the convention of `quantax.operator.Hubbard`: the lattice stays
-    periodic and the twist is spread over the bonds, so that the translations
-    remain symmetries. A spin-up fermion taken once around the axis :math:`a`
-    picks up :math:`e^{i \theta_a}`, and a spin-down fermion its conjugate.
+    matrices, in the convention of the complex hoppings of
+    `quantax.operator.Hubbard`: the lattice stays periodic and the twist is spread
+    over the bonds, so that the translations remain symmetries. A spin-up fermion
+    taken once around the axis :math:`a` picks up :math:`e^{i \theta_a}`, and a
+    spin-down fermion its conjugate.
 
     With :math:`p_{ij} = e^{i \sum_a \theta_a d_{ij,a} / L_a}` for the displacement
     :math:`d_{ij}` of ``cells`` and the extent :math:`L`, an operator of charge

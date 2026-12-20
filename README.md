@@ -145,7 +145,7 @@ for it in range(80):
 
 ### Twisted boundary conditions
 
-Give the Hamiltonian and the mean-field terms without twist, on a periodic lattice, and the twist angles as `twist`. The convention is the one of `quantax.operator.Hubbard(twist=...)`: a spin-up fermion taken once around an axis picks up `exp(i theta)`, a spin-down fermion its conjugate, and the twist is spread over the bonds, so the lattice stays translation invariant. The same phases multiply the hoppings and pairings of the reference state and of the projector. All backends work with a twist.
+Give the Hamiltonian and the mean-field terms without a twist, on a periodic lattice, and pass the angles as `twist`. The phases follow the complex hoppings of `quantax.operator.Hubbard`: a twist `theta` along an axis of `L` cells is the hopping `t * exp(1j * theta / L)` of spin-up fermions along it, and its conjugate for spin-down. All backends work with a twist. The weights become complex, so each step takes a few times the time and memory of the real case.
 
 A batch of twists of shape `(ntwist, ndim)` gives twist-averaged boundary conditions. The chains are ordered by twist, with `nsamples / ntwist` chains for each, and the optimizers minimize the average of the energies of the twists:
 
