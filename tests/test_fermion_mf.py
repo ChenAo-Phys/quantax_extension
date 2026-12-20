@@ -10,7 +10,7 @@ of the wavefunction the model represents, for random operators with 2-, 4- and
   exact one in the dense particle-number sector;
 * Pfaffian states are evaluated over the full Fock space (``Nparticles=None``),
   where the anomalous terms connect the sectors;
-* ``SingletPair`` is pinned to the equivalent ``GeneralPf``, and spin operators to
+* ``BCS`` is pinned to the equivalent ``GeneralPf``, and spin operators to
   the explicit Abrikosov-fermion bilinears.
 
 The exact references are :math:`\\left< \\psi|O|\\psi \\right>` of the dense
@@ -239,8 +239,8 @@ def test_pf_state_matches_fock_space(cplx):
     _assert_close(state.mf_expectation(op), exact)
 
 
-def test_singletpair_matches_equivalent_generalpf():
-    """SingletPair has its own rho_from_model; it must agree with the equivalent
+def test_bcs_matches_equivalent_generalpf():
+    """BCS has its own rho_from_model; it must agree with the equivalent
     GeneralPf, F_pf = [[0, F], [-F^T, 0]], including anomalous and spin-flip terms."""
     qtx.set_default_dtype(jnp.complex128)
     L = 4
@@ -248,12 +248,12 @@ def test_singletpair_matches_equivalent_generalpf():
     rng = np.random.default_rng(41)
     F = _random(rng, (L, L), True)
     Fpf = np.block([[np.zeros((L, L)), F], [-F.T, np.zeros((L, L))]])
-    sp_state = fmf.SingletPairState(fmf.SingletPair(F=jnp.asarray(F)))
+    bcs_state = fmf.BCS_State(fmf.BCS(F=jnp.asarray(F)))
     pf_state = fmf.GeneralPfState(fmf.GeneralPf(F=jnp.asarray(Fpf)))
-    assert sp_state.is_paired()
+    assert bcs_state.is_paired()
 
     op = _random_op(rng, 2 * L, _PAIRING)
-    _assert_close(sp_state.mf_expectation(op), pf_state.mf_expectation(op))
+    _assert_close(bcs_state.mf_expectation(op), pf_state.mf_expectation(op))
 
 
 # --------------------------------------------------------------------------- #
@@ -345,11 +345,24 @@ _GET_STEP_CASES = {
         False,
         3,
     ),
-    "singletpair-cplx": (
-        lambda rng: fmf.SingletPairState(
-            fmf.SingletPair(F=jnp.asarray(_random(rng, (6, 6), True)))
-        ),
+    "bcs-cplx": (
+        lambda rng: fmf.BCS_State(fmf.BCS(F=jnp.asarray(_random(rng, (6, 6), True)))),
         True,
+        (3, 3),
+    ),
+    # parameters shared over a sublattice: the step has one entry per parameter
+    "bcs-sublattice": (
+        lambda rng: fmf.BCS_State(
+            fmf.BCS(F=jnp.asarray(_random(rng, (6, 6), False)), sublattice=(2,))
+        ),
+        False,
+        (3, 3),
+    ),
+    "generalpf-sublattice": (
+        lambda rng: fmf.GeneralPfState(
+            fmf.GeneralPf(F=jnp.asarray(_antisym(rng, 12, False)), sublattice=(2,))
+        ),
+        False,
         (3, 3),
     ),
 }
@@ -447,9 +460,9 @@ def test_unsupported_site_operators_raise(fermion):
         (fmf.RestrictedDetState, lambda: fmf.GeneralDet(U=jnp.zeros((6, 3)))),
         (fmf.UnrestrictedDetState, lambda: fmf.GeneralDet(U=jnp.zeros((6, 3)))),
         (fmf.GeneralPfState, lambda: fmf.GeneralDet(U=jnp.zeros((6, 3)))),
-        (fmf.SingletPairState, lambda: fmf.GeneralPf(F=jnp.zeros((6, 6)))),
+        (fmf.BCS_State, lambda: fmf.GeneralPf(F=jnp.zeros((6, 6)))),
     ],
-    ids=["generaldet", "restricteddet", "unrestricteddet", "generalpf", "singletpair"],
+    ids=["generaldet", "restricteddet", "unrestricteddet", "generalpf", "bcs"],
 )
 def test_check_model_rejects_wrong_type(StateCls, wrong_model):
     _spinless_chain(6, 3)
@@ -459,14 +472,15 @@ def test_check_model_rejects_wrong_type(StateCls, wrong_model):
 
 @pytest.mark.parametrize("spinful", [False, True], ids=["spinless", "spinful"])
 def test_default_model(spinful):
-    # Without a model the states build the default one of their family, whose
-    # orbitals are checked in test_fermion_mf_model.py and in quantax.
+    # Without a model the states build the default one of their family. The orbitals
+    # of the determinants are checked in test_fermion_mf_orbitals.py, and the pairing
+    # below.
     if spinful:
         _spinful_chain(4, (2, 2))
         pairs = [
             (fmf.RestrictedDetState, fmf.RestrictedDet),
             (fmf.UnrestrictedDetState, fmf.UnrestrictedDet),
-            (fmf.SingletPairState, fmf.SingletPair),
+            (fmf.BCS_State, fmf.BCS),
         ]
     else:
         _spinless_chain(6, 3)
@@ -476,3 +490,26 @@ def test_default_model(spinful):
         ]
     for StateCls, ModelCls in pairs:
         assert type(StateCls().model) is ModelCls
+
+
+def test_default_pairing_is_onsite_singlets():
+    # The paired states start from on-site singlets, F = 1 between the two spins,
+    # with 10% noise: the scale of F sets the density, here half filling, whereas the
+    # random default of the quantax models isn't scaled for it. The noise has the
+    # standard deviation 0.1 std(F0), divided by sqrt(2) by the antisymmetrization of
+    # the Pfaffian, so the 80 entries stay within 6 sigma with a probability of
+    # 1 - 2e-7.
+    # To first order it changes the particle number by its trace on the paired
+    # entries, of a standard deviation below 0.09: 0.5 is more than 5 sigma.
+    L = 4
+    _spinful_chain(L, (2, 2))
+    I, O = np.eye(L), np.zeros((L, L))
+    opN = sum(qtx.operator.number_u(i) + qtx.operator.number_d(i) for i in range(L))
+    for StateCls, F0 in [
+        (fmf.BCS_State, I),
+        (fmf.GeneralPfState, np.block([[O, I], [-I, O]])),
+    ]:
+        state = StateCls()
+        F = np.asarray(state.model.F_full)
+        assert 0 < np.abs(F - F0).max() < 0.6 * np.std(F0)
+        assert abs(state.mf_expectation(opN).real - L) < 0.5

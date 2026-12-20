@@ -15,14 +15,27 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import jax.flatten_util as jfu
+import jax.random as jr
 import equinox as eqx
+from quantax.global_defs import get_sites, get_subkeys, get_default_dtype
 from quantax.state import Variational
-from quantax.model import GeneralDet, GeneralPf, SingletPair
-from .model import RestrictedDet, UnrestrictedDet
+from quantax.model import (
+    GeneralDet,
+    RestrictedDet,
+    UnrestrictedDet,
+    GeneralPf,
+    BCS,
+)
+from .orbitals import fermi_sea, _spin_fermi_sea
 from .wick import WickTerms, contraction_matrix, wick_expectation, wick_terms
 
 if TYPE_CHECKING:
     from quantax.operator import Operator
+
+
+def _add_noise(x: jax.Array) -> jax.Array:
+    """Adds 10% noise to the default parameters, to break their symmetries."""
+    return x + jr.normal(get_subkeys(), x.shape, x.dtype) * jnp.std(x) * 0.1
 
 
 class MeanFieldFermionState(Variational):
@@ -144,11 +157,13 @@ class MeanFieldFermionState(Variational):
 
 
 class GeneralDetState(MeanFieldFermionState):
-    """Determinant mean-field state, a wrapper of `~quantax.model.GeneralDet`."""
+    """Determinant mean-field state, a wrapper of `~quantax.model.GeneralDet`.
+    Without a model it starts from the Fermi sea with 10% noise, instead of the
+    random orbitals of `~quantax.model.GeneralDet`."""
 
     def _check_model(self, model) -> GeneralDet:
         if model is None:
-            model = GeneralDet()
+            model = GeneralDet(U=_add_noise(fermi_sea()))
         elif not isinstance(model, GeneralDet):
             raise ValueError("Input model must be an instance of GeneralDet.")
         return model
@@ -174,11 +189,14 @@ class GeneralDetState(MeanFieldFermionState):
 
 class RestrictedDetState(MeanFieldFermionState):
     """Restricted determinant mean-field state, a wrapper of
-    `~quantax_extension.fermion_mf.RestrictedDet`."""
+    `~quantax.model.RestrictedDet`. Without a model it starts from the Fermi sea
+    with 10% noise, as `GeneralDetState`."""
 
     def _check_model(self, model):
         if model is None:
-            model = RestrictedDet()
+            Uup, _ = _spin_fermi_sea(get_default_dtype())
+            # the model checks the shape, i.e. Nup = Ndown
+            model = RestrictedDet(U=_add_noise(Uup))
         elif not isinstance(model, RestrictedDet):
             raise ValueError("Input model must be an instance of RestrictedDet.")
         return model
@@ -203,11 +221,13 @@ class RestrictedDetState(MeanFieldFermionState):
 
 class UnrestrictedDetState(MeanFieldFermionState):
     """Unrestricted determinant mean-field state, a wrapper of
-    `~quantax_extension.fermion_mf.UnrestrictedDet`."""
+    `~quantax.model.UnrestrictedDet`. Without a model it starts from the Fermi sea
+    with 10% noise, as `GeneralDetState`."""
 
     def _check_model(self, model):
         if model is None:
-            model = UnrestrictedDet()
+            Uup, Udn = _spin_fermi_sea(get_default_dtype())
+            model = UnrestrictedDet(U=(_add_noise(Uup), _add_noise(Udn)))
         elif not isinstance(model, UnrestrictedDet):
             raise ValueError("Input model must be an instance of UnrestrictedDet.")
         return model
@@ -234,11 +254,21 @@ class UnrestrictedDetState(MeanFieldFermionState):
 
 
 class GeneralPfState(MeanFieldFermionState):
-    """Mean-field pfaffian state, a wrapper of `~quantax.model.GeneralPf`."""
+    """Mean-field pfaffian state, a wrapper of `~quantax.model.GeneralPf`. Without a
+    model, a spinful system starts from on-site singlets with 10% noise, as
+    `BCS_State`, and a spinless one from the random pairing of
+    `~quantax.model.GeneralPf`."""
 
     def _check_model(self, model):
         if model is None:
-            model = GeneralPf()
+            sites = get_sites()
+            if sites.is_spinful:
+                I = jnp.eye(sites.Nsites, dtype=get_default_dtype())
+                O = jnp.zeros_like(I)
+                F = _add_noise(jnp.block([[O, I], [-I, O]]))
+                model = GeneralPf(F=(F - F.T) / 2)
+            else:
+                model = GeneralPf()
         elif not isinstance(model, GeneralPf):
             raise ValueError("Input model must be an instance of GeneralPf.")
         return model
@@ -268,14 +298,20 @@ class GeneralPfState(MeanFieldFermionState):
         return rho, kappa
 
 
-class SingletPairState(MeanFieldFermionState):
-    """Singlet-paired mean-field state, a wrapper of `~quantax.model.SingletPair`."""
+class BCS_State(MeanFieldFermionState):
+    """BCS mean-field state of singlet pairs, a wrapper of `~quantax.model.BCS`.
+    Without a model it starts from on-site singlets, i.e. the identity as pairing
+    matrix, with 10% noise. The scale of the pairing matrix sets the density of a
+    mean-field state, here half filling, so the random pairing of
+    `~quantax.model.BCS` is a poor starting point: its scale is chosen for a
+    wavefunction of order 1 at a fixed particle number, not for the density."""
 
     def _check_model(self, model):
         if model is None:
-            model = SingletPair()
-        elif not isinstance(model, SingletPair):
-            raise ValueError("Input model must be an instance of SingletPair.")
+            F = jnp.eye(get_sites().Nsites, dtype=get_default_dtype())
+            model = BCS(F=_add_noise(F))
+        elif not isinstance(model, BCS):
+            raise ValueError("Input model must be an instance of BCS.")
         return model
 
     @classmethod
@@ -285,7 +321,7 @@ class SingletPairState(MeanFieldFermionState):
 
     @classmethod
     @eqx.filter_jit
-    def rho_from_model(cls, model: SingletPair) -> tuple[jax.Array, jax.Array]:
+    def rho_from_model(cls, model: BCS) -> tuple[jax.Array, jax.Array]:
         r"""
         Get a tuple of
         $\rho = \left< c_i^\dagger c_j \right>$ and

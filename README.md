@@ -21,7 +21,7 @@ pip install -e .            # or pip install -e ".[test]" to run the tests
 
 For GPUs, install the CUDA build of JAX that matches your driver, e.g. `pip install -U "jax[cuda13]"`.
 
-Requirements: Python 3.11-3.13, `jax>=0.8`, `equinox`, `quantax 0.4.x` and `fermix>=0.2.0` (for `slogdet(..., return_inv=True)`).
+Requirements: Python 3.11-3.13, `jax>=0.8`, `equinox`, `quantax>=0.4.1,<0.5` and `fermix>=0.2.0`.
 
 ## Fermion mean-field
 
@@ -30,15 +30,16 @@ The energy of a mean-field state follows exactly from its one-body density matri
 | State | Model | Wavefunction |
 | --- | --- | --- |
 | `GeneralDetState` | `GeneralDet` (from quantax) | Slater determinant, orbitals of any spin |
-| `RestrictedDetState` | `RestrictedDet` | one set of orbitals for both spins, `Nup = Ndown` |
-| `UnrestrictedDetState` | `UnrestrictedDet` | separate orbitals for each spin |
-| `SingletPairState` | `SingletPair` (from quantax) | singlet BCS state |
+| `RestrictedDetState` | `RestrictedDet` (from quantax) | one set of orbitals for both spins, `Nup = Ndown` |
+| `UnrestrictedDetState` | `UnrestrictedDet` (from quantax) | separate orbitals for each spin |
+| `BCS_State` | `BCS` (from quantax) | singlet BCS state |
 | `GeneralPfState` | `GeneralPf` (from quantax) | general Pfaffian (Hartree-Fock-Bogoliubov) state |
 
 - `get_step(H)` gives the exact energy gradient, and `state.energy` the energy before the step.
 - `get_loss_fn(H)` gives the energy as a function of the parameters, for optimizers like BFGS.
 - `mf_expectation(op)` measures any quantax operator exactly. Spin operators are mapped to Abrikosov fermions.
 - The states are `quantax.state.Variational` states of their models, so a trained state can also be sampled.
+- Without a model, the determinant states start from the Fermi sea and the paired states from on-site singlets at half filling, both with 10% noise. The models of quantax start from random parameters instead, which suits Monte Carlo at a fixed particle number but not a mean-field optimization, where the scale of the pairing matrix sets the density. `fmf.fermi_sea()` gives the orbital matrix of the Fermi sea, e.g. for `qtx.model.GeneralDet(U=fmf.fermi_sea())`, and `fmf.lattice_orbitals()` all plane-wave orbitals of the lattice.
 
 ### Quick start
 
