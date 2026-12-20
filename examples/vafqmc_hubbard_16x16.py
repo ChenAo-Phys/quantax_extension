@@ -19,13 +19,14 @@ nel = L * L * (W - 1) // (2 * W)
 qtx.sites.Grid([L, L], particle_type="spinful_fermion", Nparticles=(nel, nel))
 qtx.set_random_seed(42)
 
-# the reference state has an antiferromagnetic field vanishing at the domain walls
+# the reference state has an antiferromagnetic field vanishing at the domain walls;
+# tprime=None keeps Sorella's Eq. (19), without the next-nearest-neighbor hopping
 af = 0.4 * np.sin(np.pi * (np.arange(W) + 0.5) / W)
 model = vaq.VAFQMC(
     qtx.operator.Hubbard(U),
     TAU,
-    reference=vaq.stripe_terms(W, af=af),
-    projector=vaq.stripe_terms(W),
+    reference=vaq.stripe_terms(W, af=af, tprime=None),
+    projector=vaq.stripe_terms(W, tprime=None),
 )
 state = vaq.AFState(model, max_parallel=(None, 64))
 sampler = vaq.AFSampler(state, NSAMPLES)

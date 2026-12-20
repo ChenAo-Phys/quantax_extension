@@ -269,6 +269,7 @@ def stripe_terms(
     mu: ArrayLike = 0.0,
     axis: int = 0,
     hopping_terms: bool = True,
+    tprime: ArrayLike | None = 0.0,
 ) -> list[MFTerm]:
     r"""
     The stripe parametrisation of Eq. (19) of the VAFQMC paper, with ``4 W``
@@ -278,8 +279,17 @@ def stripe_terms(
     :math:`\Delta_\mathrm{AF}(r_x + W) = -\Delta_\mathrm{AF}(r_x)`, and the chemical
     potential :math:`\mu(r_x)`, all with period ``W``.
 
+    By default ``W`` more parameters are added: the next-nearest-neighbor hopping
+    :math:`t'(r_x)` (a shift of the bare one) on the bonds from :math:`r_x` to
+    :math:`r_x + 1` along ``axis``. The mirror that fixes the stripe maps the two
+    diagonal bonds between the same two columns onto each other, so they share
+    one parameter.
+
     :param af, mu: Initial values, scalars or arrays of shape ``(W,)``.
     :param hopping_terms: Whether to include the ``2 W`` hopping parameters.
+    :param tprime:
+        Initial values of :math:`t'(r_x)`, a scalar or an array of shape ``(W,)``.
+        ``None`` leaves the term out, which gives Eq. (19) with ``4 W`` parameters.
     """
     lattice = check_lattice()
     if lattice.shape[axis + 1] % (2 * W) != 0 and lattice.boundary[axis] != 0:
@@ -296,7 +306,31 @@ def stripe_terms(
     if hopping_terms:
         for ax in range(lattice.ndim):
             terms.append(hopping(0.0, 1, ax, group, name=f"t_{ax}"))
+    if tprime is not None:
+        terms.append(_stripe_hopping(tprime, 2, W, axis, "tprime"))
     return terms
+
+
+def _stripe_hopping(init, n_neighbor: int, W: int, axis: int, name: str) -> MFTerm:
+    """`hopping` with the parameter of a bond given by the coordinate along ``axis``
+    (mod ``W``) of its end from which it points in the positive direction of
+    ``axis``. `hopping` labels a bond by its end ``i`` from `_bonds`, which points
+    in the positive direction of the first axis it moves along, so the diagonals of
+    a stripe along axis 1 would get different labels."""
+    lattice = check_lattice()
+    N = lattice.Nsites
+    r = lattice.xyz_from_index[:, axis + 1]
+    extent = lattice.shape[axis + 1]
+    idx, coef = [], []
+    for i, j, s, _ in _bonds(n_neighbor):
+        d = r[j] - r[i]
+        if lattice.boundary[axis] != 0:
+            d = (d + extent // 2) % extent - extent // 2
+        p = r[i] % W if d >= 0 else r[j] % W
+        for a, b in ((i, j), (j, i), (i + N, j + N), (j + N, i + N)):
+            idx.append((p, a, b))
+            coef.append(-s)
+    return MFTerm(name, _init_values(init, W), np.array(idx), np.array(coef))
 
 
 def uniform_terms(

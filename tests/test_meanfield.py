@@ -11,7 +11,8 @@ def test_stripe_terms():
     H = Hubbard(8.0)
     af = np.array([0.1, 0.3, 0.3, 0.1])
     mf = vaq.mean_field(H, vaq.stripe_terms(W, af=af, mu=0.2))
-    assert mf.nparams == 4 * W
+    assert mf.nparams == 5 * W  # with t'(r_x), the default
+    assert vaq.mean_field(H, vaq.stripe_terms(W, tprime=None)).nparams == 4 * W
     assert not mf.pairing and not mf.spin_mixing
     h = np.asarray(mf.h())
     assert np.allclose(h, h.T)
@@ -28,6 +29,34 @@ def test_stripe_terms():
     assert np.allclose(mf.get("af"), af)
     with pytest.raises(ValueError, match="multiple"):
         vaq.stripe_terms(3)
+
+
+def test_stripe_terms_tprime():
+    W = 4
+    tp = np.array([-0.1, -0.02, 0.03, -0.07])
+    for shape, axis in (([8, 4], 0), ([4, 8], 1)):
+        lat = qtx.sites.Grid(
+            shape, particle_type="spinful_fermion", Nparticles=(14, 14)
+        )
+        N, L = lat.Nsites, np.asarray(shape)
+        mf = vaq.mean_field(Hubbard(8.0), vaq.stripe_terms(W, axis=axis, tprime=tp))
+        assert mf.nparams == 5 * W
+        assert np.allclose(mf.get("tprime"), tp)
+        h = np.asarray(mf.h())
+        e, o = np.eye(2, dtype=int)[axis], np.eye(2, dtype=int)[1 - axis]
+        for i in range(N):
+            r = lat.xyz_from_index[i, 1:]
+            for sgn in (1, -1):  # both diagonals from r_x to r_x + 1 carry t'(r_x)
+                j = lat.index_from_xyz[(0, *((r + e + sgn * o) % L))]
+                assert np.isclose(h[i, j], -tp[r[axis] % W]) and np.isclose(
+                    h[j, i], h[i, j]
+                )
+                assert np.isclose(h[i + N, j + N], h[i, j])
+    # equal values give the uniform next-nearest-neighbor hopping
+    qtx.sites.Grid([8, 4], particle_type="spinful_fermion", Nparticles=(14, 14))
+    uniform = vaq.mean_field(Hubbard(8.0), [vaq.hopping(-0.2, 2)])
+    striped = vaq.mean_field(Hubbard(8.0), vaq.stripe_terms(W, tprime=-0.2))
+    assert np.allclose(np.asarray(striped.h()), np.asarray(uniform.h()))
 
 
 def test_uniform_dwave_terms():

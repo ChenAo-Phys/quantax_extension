@@ -75,7 +75,7 @@ The ansatz applies a projector to a mean-field reference state. The projector al
   - `hfb`: general Hartree-Fock-Bogoliubov states, with the sign from Pfaffians. Use it when `S_z` is not conserved.
 
   By default the cheapest compatible backend is chosen.
-- **Mean-field parametrizations**: chemical potentials, spin fields (collinear or not), hoppings and singlet pairings, each with its own site grouping. There are also ready-made sets: the stripe set (Eq. 19 of the paper) and the uniform set (Eq. 21).
+- **Mean-field parametrizations**: chemical potentials, spin fields (collinear or not), hoppings and singlet pairings, each with its own site grouping. There are also ready-made sets: the stripe set (Eq. 19 of the paper, with a next-nearest-neighbor hopping added by default) and the uniform set (Eq. 21).
 - **Chemical potential**: `VAFQMC(H, ..., mu=...)` works with `H - mu N`, with `H` given without the chemical potential. `mu` enters the Hamiltonian, the reference state and the projector together, and `state.mu = ...` changes it without recompiling anything.
 - **Twisted boundary conditions**: `VAFQMC(H, ..., twist=...)` takes one twist or a batch of twists for twist averaging, with every Markov chain on one of the twists. The twists can be changed without recompiling as well.
 - **Measurements**: local estimators of any quantax operator by Wick contractions (`AFState.local_operator`), not only the energy.
