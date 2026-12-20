@@ -71,8 +71,9 @@ def test_operators_reuse_the_compiled_function(monkeypatch):
 
         return wrapped
 
-    monkeypatch.setattr(st, "weight_and_contraction",
-                        counting("operators", st.weight_and_contraction))
+    monkeypatch.setattr(
+        st, "weight_and_contraction", counting("operators", st.weight_and_contraction)
+    )
     monkeypatch.setattr(st, "measure_energy", counting("energy", st.measure_energy))
     state = vaq.AFState(build("bcs"))
     x = _fields(state, 8)
@@ -105,12 +106,15 @@ def _check_squared(state, x):
     H = _hamiltonian(K, np.asarray(model.hubbard.U))
     c = model.hubbard.const
     sign, logabs, eloc, nloc, e2 = (
-        np.asarray(v) for v in state.measure(x, return_number=True, return_energy_squared=True)
+        np.asarray(v)
+        for v in state.measure(x, return_number=True, return_energy_squared=True)
     )
     ref_e = np.asarray(state.local_operator(H, x)) + c
     ref_e2 = np.asarray(state.local_operator(H @ H, x)) + 2 * c * (ref_e - c) + c**2
     scale = np.max(np.abs(ref_e2))
-    np.testing.assert_allclose(eloc, ref_e, rtol=1e-10, atol=1e-10 * np.max(np.abs(ref_e)))
+    np.testing.assert_allclose(
+        eloc, ref_e, rtol=1e-10, atol=1e-10 * np.max(np.abs(ref_e))
+    )
     np.testing.assert_allclose(e2, ref_e2, rtol=1e-10, atol=1e-10 * scale)
     # the other outputs are those of measure
     for g, r in zip((sign, logabs, eloc, nloc), state.measure(x, return_number=True)):
@@ -142,4 +146,6 @@ def test_energy_squared_of_a_batch_of_twists():
         single = vaq.AFState(build_twisted("bcs", float(theta[0])))
         *_, e2_t, o_t = single.measure(x[sl], return_energy_squared=True, operators=ops)
         np.testing.assert_allclose(np.asarray(e2)[sl], np.asarray(e2_t), rtol=1e-10)
-        np.testing.assert_allclose(np.asarray(oloc)[sl], np.asarray(o_t), rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(
+            np.asarray(oloc)[sl], np.asarray(o_t), rtol=1e-10, atol=1e-12
+        )

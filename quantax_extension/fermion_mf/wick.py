@@ -311,7 +311,12 @@ def hubbard_square(
         slots = [(i, M, True), (i, 0, False), (i, M + N, True), (i, N, False)]
         return slots, [(U, i)]
 
-    T1, T2, V1, V2 = one_body("a", "b"), one_body("c", "d"), interaction("i"), interaction("j")
+    T1, T2, V1, V2 = (
+        one_body("a", "b"),
+        one_body("c", "d"),
+        interaction("i"),
+        interaction("j"),
+    )
     out = jnp.zeros(C.shape[:-2], jnp.result_type(C.dtype, K.dtype))
     for (s1, w1), (s2, w2) in [(T1, T2), (T1, V1), (V1, T1), (V1, V2)]:
         out = out + _summed_string(C, s1 + s2, sizes, w1 + w2, normal_only)
