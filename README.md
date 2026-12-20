@@ -116,11 +116,10 @@ JAX reserves most of the GPU memory by default. On a shared GPU, limit it before
 
 ### Grand-canonical ensemble
 
-The `bcs` and `hfb` backends don't conserve the particle number, so the density is set by a chemical potential. Give it as `mu` instead of adding `-mu N` to the operator. Then you can tune it during the optimization, and nothing is compiled again:
+`bcs` and `hfb` don't conserve the particle number, so the density is set by a chemical potential. Pass it as `mu` instead of adding `-mu N` to `H`. It then shifts the Hamiltonian, the reference state and the projector together, and you can change it with `state.mu = ...` without recompiling:
 
 ```python
-# no Nparticles; the anti-periodic axis keeps the momenta off the nodes of the
-# d-wave pairing, so that the density changes smoothly with mu
+# no Nparticles; the anti-periodic axis keeps the momenta off the d-wave nodes
 qtx.sites.Grid([4, 4], boundary=[1, -1], particle_type="spinful_fermion")
 model = vaq.VAFQMC(
     qtx.operator.Hubbard(4.0),
@@ -136,12 +135,11 @@ optimizer = vaq.SR(state)
 N_target = 14
 for it in range(80):
     state.update(0.01 * optimizer.get_step(sampler.sweep()))
-    # optimizer.energy is the energy of H - mu N for the mu of this step
-    print(it, state.mu, optimizer.energy, optimizer.particle_number)
+    print(it, state.mu, optimizer.energy, optimizer.particle_number)  # energy of H - mu N
     state.mu -= 0.02 * (optimizer.particle_number - N_target)
 ```
 
-`mu` is subtracted from the one-body matrix of the Hamiltonian and of both mean-field Hamiltonians, so the reference state and the projector follow it. Trainable chemical potentials of the mean-field Hamiltonians (`vaq.chemical_potential`) add to it. `state.save` stores `mu` with the parameters, and such a file only loads into a model that is also built with `mu`.
+`state.save` stores `mu` with the parameters, so a saved file only loads into a model that is also built with `mu`.
 
 ### Twisted boundary conditions
 
