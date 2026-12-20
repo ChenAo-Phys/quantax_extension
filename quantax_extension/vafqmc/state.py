@@ -1,6 +1,6 @@
 from __future__ import annotations
 from operator import add
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import BinaryIO
 from pathlib import Path
 from functools import partial, reduce
@@ -18,7 +18,7 @@ from quantax.utils import (
     to_distributed_array,
     to_replicated_array,
 )
-from ..fermion_mf.wick import wick_terms
+from ..fermion_mf.wick import hubbard_square, wick_expectation, wick_terms
 from .model import (
     VAFQMC,
     Shared,
@@ -28,6 +28,7 @@ from .model import (
     measure,
     measure_energy,
     overlap,
+    weight_and_contraction,
 )
 from .utils import Static
 
@@ -186,6 +187,19 @@ def _energy_context(model: VAFQMC, member, shared: Shared | None):
     return shared, model.energy_coefs(twist)
 
 
+def _hubbard_matrices(model: VAFQMC, terms, coefs):
+    """The dense one-body matrix of :math:`H - \\mu N` with the phases of the twist
+    of ``coefs``, and the on-site repulsion, from the Wick strings of the energy."""
+    hop, interaction = terms
+    coef = hop.coef if coefs is None or coefs[0] is None else coefs[0]
+    M = 2 * model.nsites
+    K = jnp.zeros((M, M), jnp.result_type(jnp.asarray(coef).dtype, model.dtype))
+    K = K.at[hop.idx[:, 0] - M, hop.idx[:, 1]].add(coef)
+    if model.mu is not None:
+        K = K - model.mu * jnp.eye(M, dtype=K.dtype)
+    return K, interaction.coef
+
+
 class AFState:
     r"""
     The variational state of a `~quantax_extension.vafqmc.VAFQMC` ansatz in the space
@@ -249,6 +263,9 @@ class AFState:
             lambda m, flat: self._ravel(m)[1](flat.astype(self._dtype))
         )
         self._terms_cache: dict[int, tuple[Operator, Static]] = {}
+        self._operators_cache: dict[
+            tuple[int, ...], tuple[tuple[Operator, ...], Static]
+        ] = {}
 
     # ------------------------------------------------------------------ properties
     @property
@@ -487,21 +504,62 @@ class AFState:
         chunk = self._forward_chunk
         return _evaluate(model, _energy_context, kernel, chunk, x, (), shared)[0]
 
-    def _measure_energy_fn(self, model: VAFQMC, shared: Shared, x: jax.Array):
+    def _measure_energy_fn(
+        self,
+        model: VAFQMC,
+        shared: Shared,
+        x: jax.Array,
+        operators: Static | None = None,
+        squared: bool = False,
+    ):
         backend, terms = model.backend, model.energy_terms
-        # One function for all calls: the particle number comes with the energy
-        # for the backends that don't conserve it.
+        # One function for all calls without extras: the particle number comes
+        # with the energy for the backends that don't conserve it.
         number = backend.nparticles is None
 
         def kernel(model, ctx, xb):
             shared, coefs = ctx
-            out = measure_energy(backend, terms, shared, model.mu, xb, number, coefs)
-            return out, ()
+            if operators is None and not squared:
+                out = measure_energy(
+                    backend, terms, shared, model.mu, xb, number, coefs
+                )
+                return out, ()
+            # one contraction matrix for the energy and everything else
+            sign, logabs, C = weight_and_contraction(backend, shared, xb)
+            eloc, nloc = local_energy(C, terms, model.mu, number, coefs)
+            extras = {}
+            if number:
+                extras["n"] = nloc
+            if squared:
+                K, U = _hubbard_matrices(model, terms, coefs)
+                normal = backend.nparticles is not None  # determinants
+                extras["e2"] = hubbard_square(C, K, U, normal_only=normal)
+            if operators is not None:
+                extras["o"] = jnp.stack(
+                    [wick_expectation(C, t) for t in operators.value], -1
+                )
+            return (sign, logabs, eloc, extras), ()
 
         chunk = self._forward_chunk
         return _evaluate(model, _energy_context, kernel, chunk, x, (), shared)[0]
 
-    def measure(self, x: jax.Array, return_number: bool = False) -> tuple:
+    def _operator_terms(self, operators: tuple[Operator, ...]) -> Static:
+        """The Wick strings of the operators, one `Static` per tuple of operators,
+        so that the same operators reuse one compiled function."""
+        key = tuple(id(op) for op in operators)
+        cached = self._operators_cache.get(key)
+        if cached is None or any(a is not b for a, b in zip(cached[0], operators)):
+            cached = (operators, Static(tuple(wick_terms(op) for op in operators)))
+            self._operators_cache[key] = cached
+        return cached[1]
+
+    def measure(
+        self,
+        x: jax.Array,
+        return_number: bool = False,
+        operators: Sequence[Operator] = (),
+        return_energy_squared: bool = False,
+    ) -> tuple:
         r"""
         Evaluate the weight :math:`W(x)` and the local energy for a batch of field
         configurations of shape ``(nsamples, 2, nlayers, Nsites)``.
@@ -509,32 +567,64 @@ class AFState:
         :param return_number:
             Whether to return the local particle number as well. It is the fixed
             number of particles for a backend that conserves it.
+        :param operators:
+            Operators whose local estimators are returned as well. They come from
+            the contraction matrix of the energy, so the samples are propagated
+            once for all of them, unlike separate calls of `local_operator`. The
+            operators are the same for all twists of a model with twists.
+        :param return_energy_squared:
+            Whether to return the local estimator of :math:`H^2` as well, from the
+            same contraction matrix (`~quantax_extension.fermion_mf.wick.hubbard_square`).
+            The variance of the energy is
+            :math:`\langle\langle h_2 \rangle\rangle - \langle\langle e \rangle\rangle^2`
+            in the reweighted averages over the samples.
         :return:
             ``(sign, logabs, eloc)``: the phase :math:`W / |W|`, the logarithm of
             :math:`|W|` up to a constant, and the local energy
             :math:`e(x) = \langle \phi(\sigma') | H | \phi(\sigma) \rangle / W(x)`,
             with :math:`H - \mu N` in the place of :math:`H` for a model with a
-            chemical potential `mu`. With ``return_number``, they are followed by
-            the local particle number
-            :math:`n(x) = \langle \phi(\sigma') | N | \phi(\sigma) \rangle / W(x)`.
-            The phase and the local energy are complex for a model with a twist.
+            chemical potential `mu`. They are followed, in this order and only when
+            asked for, by the local particle number
+            :math:`n(x) = \langle \phi(\sigma') | N | \phi(\sigma) \rangle / W(x)`,
+            the local estimator
+            :math:`h_2(x) = \langle \phi(\sigma') | H^2 | \phi(\sigma) \rangle / W(x)`
+            (again with :math:`H - \mu N`), and the local estimators
+            :math:`\langle \phi(\sigma') | O_k | \phi(\sigma) \rangle / W(x)` of the
+            operators, shape ``(nsamples, len(operators))``. The phase and the local
+            estimators are complex for a model with a twist.
         """
         x = self._to_fields(x)
         model = self._model
-        sign, logabs, eloc, *nloc = self._measure_energy(model, self.prepare(), x)
-        eloc = eloc + model.hubbard.const
-        if not return_number:
-            return sign, logabs, eloc
-        if model.backend.nparticles is not None:
-            nloc = [jnp.full(logabs.shape, model.backend.nparticles, logabs.dtype)]
-        return sign, logabs, eloc, nloc[0]
+        operators = tuple(operators)
+        const = model.hubbard.const
+        if operators or return_energy_squared:
+            terms = self._operator_terms(operators) if operators else None
+            out = self._measure_energy(
+                model, self.prepare(), x, terms, return_energy_squared
+            )
+            sign, logabs, eloc, extras = out
+            nloc = [extras["n"]] if "n" in extras else []
+        else:
+            sign, logabs, eloc, *nloc = self._measure_energy(model, self.prepare(), x)
+            extras = {}
+        out = (sign, logabs, eloc + const)
+        if return_number:
+            if model.backend.nparticles is not None:
+                nloc = [jnp.full(logabs.shape, model.backend.nparticles, logabs.dtype)]
+            out += (nloc[0],)
+        if return_energy_squared:
+            out += (extras["e2"] + 2 * const * eloc + const**2,)
+        if operators:
+            out += (extras["o"],)
+        return out
 
     def local_operator(self, operator: Operator, x: jax.Array) -> jax.Array:
         r"""
         The local estimator
         :math:`\langle \phi(\sigma') | O | \phi(\sigma) \rangle / W(x)` of an
         operator for a batch of field configurations. The operator is the same for
-        all twists of a model with twists.
+        all twists of a model with twists. Every call propagates the samples again:
+        measure several operators with ``measure(x, operators=...)``.
         """
         cached = self._terms_cache.get(id(operator))
         if cached is None or cached[0] is not operator:

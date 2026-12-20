@@ -212,3 +212,107 @@ def wick_expectation(C: jax.Array, terms: tuple[WickTerms, ...]) -> jax.Array:
             vals = _contract(C, idx)
             out = out + jnp.sum(vals * _as_precision(coef, C.dtype), axis=-1)
     return out
+
+
+def _matchings(slots: list[int]) -> list[tuple[int, list[tuple[int, int]]]]:
+    """The perfect matchings of the positions ``slots`` of an operator string with
+    their signs in the Wick expansion: a pair ``(s, t)`` with ``s < t`` contracts to
+    ``C[idx_s, idx_t]``, expanded along the first operator as in `_contract`."""
+    if not slots:
+        return [(1, [])]
+    first, rest = slots[0], slots[1:]
+    out = []
+    for j, other in enumerate(rest):
+        sign = 1 if j % 2 == 0 else -1
+        for s, pairs in _matchings(rest[:j] + rest[j + 1 :]):
+            out.append((sign * s, [(first, other)] + pairs))
+    return out
+
+
+def _summed_string(
+    C: jax.Array,
+    slots: list[tuple[str, int, bool]],
+    sizes: dict[str, int],
+    weights: list[tuple[jax.Array, str]],
+    normal_only: bool,
+) -> jax.Array:
+    r"""
+    :math:`\sum_{u, v, ...} w(u, v, ...) \langle \Psi_{o_1 + u_1} \Psi_{o_2 + u_2} ... \rangle`
+    for strings whose operators run over index variables, by Wick's theorem. Every
+    matching of the operators is one `jnp.einsum` over the variables, so a sum over
+    many strings costs a few matrix products instead of one term per string.
+
+    :param slots:
+        One ``(variable, offset, creation)`` per operator of the string: the
+        operator is :math:`\Psi_{offset + v}` for the value ``v`` of the variable,
+        a letter, and ``creation`` tells whether it is a :math:`c^\dagger`.
+    :param sizes: The range of every variable.
+    :param weights: ``(array, letters)``: the factors of the summand.
+    :param normal_only:
+        Whether :math:`\langle c c \rangle = \langle c^\dagger c^\dagger \rangle = 0`,
+        e.g. for determinants, so that the matchings with such pairs are skipped.
+    """
+    out = jnp.zeros(C.shape[:-2], C.dtype)
+    for sign, pairs in _matchings(list(range(len(slots)))):
+        if normal_only and any(slots[s][2] == slots[t][2] for s, t in pairs):
+            continue
+        operands, subscripts = [], []
+        for s, t in pairs:
+            (u, ou, _), (v, ov, _) = slots[s], slots[t]
+            block = C[..., ou : ou + sizes[u], ov : ov + sizes[v]]
+            if u == v:
+                operands.append(jnp.diagonal(block, axis1=-2, axis2=-1))
+                subscripts.append("..." + u)
+            else:
+                operands.append(block)
+                subscripts.append("..." + u + v)
+        for w, letters in weights:
+            operands.append(w)
+            subscripts.append(letters)
+        term = jnp.einsum(",".join(subscripts) + "->...", *operands)
+        out = out + term if sign > 0 else out - term
+    return out
+
+
+def hubbard_square(
+    C: jax.Array, K: ArrayLike, U: ArrayLike, normal_only: bool = False
+) -> jax.Array:
+    r"""
+    The expectation value of :math:`H^2` for the Hubbard Hamiltonian
+    :math:`H = \sum_{ab} K_{ab} c_a^\dagger c_b + \sum_i U_i n_{i\uparrow} n_{i\downarrow}`
+    on a spinful fermion lattice, from the contraction matrix ``C`` of shape
+    ``(..., 2M, 2M)``. The mode ``a = i`` is the spin-up mode of site ``i`` and
+    ``a = i + M / 2`` the spin-down one.
+
+    :math:`H^2` has far too many strings for `wick_expectation` on large lattices.
+    Here every matching of the Wick expansion of the four products
+    :math:`T T`, :math:`T V`, :math:`V T` and :math:`V V` of the one-body part
+    :math:`T` and the interaction :math:`V` is summed over the modes and sites as
+    a matrix product: the cost is :math:`O(M^3)`, about that of one propagation
+    step of a determinant.
+
+    :param K: The one-body matrix, shape ``(M, M)``.
+    :param U: The on-site repulsion, shape ``(M / 2,)``.
+    :param normal_only:
+        Whether :math:`C` has no anomalous contractions, as for determinants: the
+        matchings with :math:`\langle c c \rangle` or
+        :math:`\langle c^\dagger c^\dagger \rangle` are skipped.
+    """
+    M = C.shape[-1] // 2
+    N = M // 2
+    sizes = dict(a=M, b=M, c=M, d=M, i=N, j=N)
+    K = _as_precision(K, jnp.result_type(C.dtype, jnp.asarray(K).dtype))
+    U = _as_precision(U, C.dtype)
+
+    def one_body(a, b):
+        return [(a, M, True), (b, 0, False)], [(K, a + b)]
+
+    def interaction(i):
+        slots = [(i, M, True), (i, 0, False), (i, M + N, True), (i, N, False)]
+        return slots, [(U, i)]
+
+    T1, T2, V1, V2 = one_body("a", "b"), one_body("c", "d"), interaction("i"), interaction("j")
+    out = jnp.zeros(C.shape[:-2], jnp.result_type(C.dtype, K.dtype))
+    for (s1, w1), (s2, w2) in [(T1, T2), (T1, V1), (V1, T1), (V1, V2)]:
+        out = out + _summed_string(C, s1 + s2, sizes, w1 + w2, normal_only)
+    return out
