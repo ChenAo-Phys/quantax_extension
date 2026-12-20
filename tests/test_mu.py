@@ -329,7 +329,7 @@ def test_changing_mu_does_not_recompile(case, monkeypatch):
         with jax.log_compiles():
             state = vaq.AFState(build(case, 0.6, mu_input=True))
             sampler = vaq.AFSampler(state, 64, thermal_sweeps=2)
-            optimizer = vaq.Adam(state)  # bounded steps, also for few samples
+            optimizer = vaq.SR(state)
 
             def step(mu=None):
                 if mu is not None:

@@ -287,29 +287,3 @@ class SR(_Optimizer):
             b1 = solver(g.obar.T, g.explicit)
             step = solver(g.obar, g.ebar + b1)
         return to_replicated_array(step)
-
-
-class Adam(_Optimizer):
-    """Adam on the plain energy gradient."""
-
-    def __init__(
-        self, state: AFState, b1: float = 0.9, b2: float = 0.999, eps: float = 1e-8
-    ):
-        super().__init__(state)
-        self._b1, self._b2, self._eps = b1, b2, eps
-        self._m = jnp.zeros(state.nparams, state.dtype)
-        self._v = jnp.zeros(state.nparams, state.dtype)
-        self._t = 0
-
-    def get_step(self, samples: AFSamples | jax.Array) -> jax.Array:
-        r"""
-        The step :math:`\delta\theta` for the given samples, to be scaled by the
-        learning rate and applied by `~quantax_extension.vafqmc.AFState.update`.
-        """
-        grad = jnp.asarray(self._gradient(samples).grad)
-        self._t += 1
-        self._m = self._b1 * self._m + (1 - self._b1) * grad
-        self._v = self._b2 * self._v + (1 - self._b2) * grad**2
-        m_hat = self._m / (1 - self._b1**self._t)
-        v_hat = self._v / (1 - self._b2**self._t)
-        return to_replicated_array(m_hat / (jnp.sqrt(v_hat) + self._eps))

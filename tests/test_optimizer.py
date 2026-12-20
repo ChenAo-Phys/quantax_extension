@@ -56,19 +56,6 @@ def test_sr_reaches_exact_optimum():
     assert 0 < sign <= 1
 
 
-def test_adam_lowers_energy():
-    state = vaq.AFState(build("det"))
-    f = _exact_energy_fn(state)
-    theta0 = np.asarray(state.get_params_flatten())
-    E0 = f(theta0)
-    state.set_params_flatten(jnp.asarray(theta0))
-    sampler = vaq.AFSampler(state, 2048, thermal_sweeps=20)
-    optimizer = vaq.Adam(state)
-    for _ in range(40):
-        state.update(0.02 * optimizer.get_step(sampler.sweep()))
-    assert f(np.asarray(state.get_params_flatten())) < E0 - 1e-3
-
-
 def test_save_and_load(tmp_path):
     state = vaq.AFState(build("det"))
     state.update(0.1 * jnp.ones(state.nparams))

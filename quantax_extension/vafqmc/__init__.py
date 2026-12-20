@@ -24,4 +24,4 @@ from ..fermion_mf.wick import WickTerms, wick_terms, wick_expectation
 from .model import VAFQMC, Shared, propagate, measure
 from .state import AFState
 from .sampler import AFSampler, AFSamples
-from .optimizer import SR, Adam, Estimate, reweighted_mean
+from .optimizer import SR, Estimate, reweighted_mean
