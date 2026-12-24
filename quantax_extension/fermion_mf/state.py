@@ -26,7 +26,7 @@ from quantax.model import (
     GeneralPf,
     BCS,
 )
-from .orbitals import fermi_sea, _spin_fermi_sea
+from .orbitals import fermi_sea, _spin_numbers
 from .wick import WickTerms, contraction_matrix, wick_expectation, wick_terms
 
 if TYPE_CHECKING:
@@ -194,9 +194,10 @@ class RestrictedDetState(MeanFieldFermionState):
 
     def _check_model(self, model):
         if model is None:
-            Uup, _ = _spin_fermi_sea(get_default_dtype())
-            # the model checks the shape, i.e. Nup = Ndown
-            model = RestrictedDet(U=_add_noise(Uup))
+            # the spin-up block of the Fermi sea; the model checks Nup = Ndown
+            U = fermi_sea()
+            Nup, _ = _spin_numbers()
+            model = RestrictedDet(U=_add_noise(U[: get_sites().Nsites, :Nup]))
         elif not isinstance(model, RestrictedDet):
             raise ValueError("Input model must be an instance of RestrictedDet.")
         return model
@@ -226,7 +227,10 @@ class UnrestrictedDetState(MeanFieldFermionState):
 
     def _check_model(self, model):
         if model is None:
-            Uup, Udn = _spin_fermi_sea(get_default_dtype())
+            # the spin blocks of the Fermi sea
+            U, L = fermi_sea(), get_sites().Nsites
+            Nup, _ = _spin_numbers()
+            Uup, Udn = U[:L, :Nup], U[L:, Nup:]
             model = UnrestrictedDet(U=(_add_noise(Uup), _add_noise(Udn)))
         elif not isinstance(model, UnrestrictedDet):
             raise ValueError("Input model must be an instance of UnrestrictedDet.")

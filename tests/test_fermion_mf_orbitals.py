@@ -40,20 +40,104 @@ def _assert_sorted_eigenbasis(orbs, H):
     assert np.all(np.diff(np.real(np.diag(E))) > -1e-9)
 
 
-@pytest.mark.parametrize("use_real", [False, True])
-@pytest.mark.parametrize("extent", [[3, 3], [4, 4], [4, 3], [5]])
-def test_orbitals_are_sorted_tight_binding_eigenstates(extent, use_real):
-    # nearest-neighbor tight-binding eigenstates in ascending energy, so the first
-    # N orbitals are the free-fermion ground state
-    lattice = Grid(extent)
+def _signed_hopping(lattice):
+    """Nearest-neighbor hopping -1, times -1 across an anti-periodic boundary."""
     N = lattice.Nsites
+    H = np.zeros((N, N))
+    neighbor, sign = lattice.get_neighbor(1, return_sign=True)
+    i, j = neighbor.T
+    H[i, j] = H[j, i] = -sign
+    return H
+
+
+# extent and boundary of grids of spinless fermions
+_GRIDS = {
+    "3x3": ([3, 3], 1),
+    "4x4": ([4, 4], 1),
+    "4x3": ([4, 3], 1),
+    "5": ([5], 1),
+    "4x4-apbc": ([4, 4], -1),
+    "3x5-mixed": ([3, 5], (-1, 1)),
+    "5-apbc": ([5], -1),
+    "6-apbc": ([6], -1),
+}
+
+
+def _grid(case):
+    extent, boundary = _GRIDS[case]
+    return Grid(extent, boundary, PARTICLE_TYPE.spinless_fermion)
+
+
+@pytest.mark.parametrize("use_real", [False, True])
+@pytest.mark.parametrize("case", _GRIDS)
+def test_orbitals_are_sorted_tight_binding_eigenstates(case, use_real):
+    # nearest-neighbor tight-binding eigenstates in ascending energy, so the first
+    # N orbitals are the free-fermion ground state; the momenta along an
+    # anti-periodic axis are shifted by pi / L, also for real orbitals
+    lattice = _grid(case)
     orbs = fmf.lattice_orbitals(use_real=use_real)
     if use_real:
         assert not np.iscomplexobj(orbs)
-    H = np.zeros((N, N))
-    i, j = lattice.get_neighbor(1).T
-    H[i, j] = H[j, i] = -1.0
-    _assert_sorted_eigenbasis(orbs, H)
+    _assert_sorted_eigenbasis(orbs, _signed_hopping(lattice))
+
+
+def _momenta(orbs, lattice):
+    """The momentum k.a of every plane wave along every axis, from its first site."""
+    assert np.allclose(np.abs(orbs), 1 / np.sqrt(lattice.Nsites))
+    step = [
+        lattice.index_from_xyz[(0, *np.eye(lattice.ndim, dtype=int)[a])]
+        for a in range(lattice.ndim)
+    ]
+    return np.angle(orbs[step] / orbs[0]).T
+
+
+def _blocks(orbs, lattice):
+    """
+    The columns of every pair k, -k and of every k = -k, checked to be in the order
+    of `lattice_orbitals`: pairs adjacent, k = -k last in its shell.
+    """
+    k = _momenta(orbs, lattice)
+    E = np.real(np.diag(orbs.conj().T @ _signed_hopping(lattice) @ orbs))
+    blocks, c = [], 0
+    while c < len(k):
+        if np.allclose(np.exp(2j * k[c]), 1):
+            blocks.append([c])
+            c += 1
+        else:
+            assert np.allclose(np.exp(1j * (k[c] + k[c + 1])), 1)
+            # a pair after a k = -k of the same shell
+            if blocks and len(blocks[-1]) == 1:
+                assert not np.isclose(E[c], E[blocks[-1][0]])
+            blocks.append([c, c + 1])
+            c += 2
+    return blocks
+
+
+@pytest.mark.parametrize("case", _GRIDS)
+def test_orbitals_pair_the_momenta(case):
+    # Pairs k, -k are adjacent and the k = -k come last in their shell, so every
+    # prefix that ends on a pair has zero total momentum. The real orbitals span the
+    # same spaces.
+    lattice = _grid(case)
+    orbs = fmf.lattice_orbitals()
+    real = fmf.lattice_orbitals(use_real=True)
+    k = _momenta(orbs, lattice)
+    for block in _blocks(orbs, lattice):
+        P = orbs[:, block] @ orbs[:, block].conj().T
+        assert np.allclose(real[:, block] @ real[:, block].T, P)
+        if len(block) == 2:
+            assert np.allclose(np.exp(1j * k[block].sum(0)), 1)
+
+
+def test_orbitals_order_within_a_shell():
+    # the order is fixed: the shell E = 0 of the 4x4 grid (columns 5 to 10) holds
+    # the pairs of (pi/2, -pi/2) and (pi/2, pi/2), then (0, pi) and (pi, 0)
+    lattice = _grid("4x4")
+    k = _momenta(fmf.lattice_orbitals(), lattice)[5:11]
+    expected = (
+        np.pi / 4 * np.array([[2, -2], [-2, 2], [2, 2], [-2, -2], [0, 4], [4, 0]])
+    )
+    assert np.allclose(np.exp(1j * k), np.exp(1j * expected))
 
 
 @pytest.mark.parametrize("use_real", [False, True])
@@ -104,6 +188,18 @@ def test_fermi_sea_spinful_shape_and_block_diagonal(Nparticles, Nup, Ndn):
     # down rows (L:) must be zero on the up columns (:Nup)
     assert np.abs(U[L:, :Nup]).max() == 0.0
     assert np.abs(U[:L, :Nup]).min() > 0 and np.abs(U[L:, Nup:]).min() > 0
+
+
+@pytest.mark.parametrize("dtype", [jnp.float64, jnp.complex128])
+def test_fermi_sea_takes_the_first_orbitals_of_each_spin(dtype):
+    # spin up: the first Nup orbitals; spin down: the first Ndown orbitals with the
+    # opposite momenta, so that a lone spin-up k meets the spin-down -k
+    lattice = Grid([4, 4], 1, PARTICLE_TYPE.spinful_fermion, (6, 7))
+    L = lattice.Nsites
+    use_real = dtype == jnp.float64
+    U = np.asarray(fmf.fermi_sea(dtype))
+    assert np.allclose(U[:L, :6], fmf.lattice_orbitals(use_real)[:, :6])
+    assert np.allclose(U[L:, 6:], fmf.lattice_orbitals(use_real).conj()[:, :7])
 
 
 def test_fermi_sea_needs_fixed_particle_number():
