@@ -231,12 +231,14 @@ Fit the finals of one series only: one $h^*$ and one protocol.
 ## Energy
 
 ```bash
-python scripts/teff_fit.py energy.txt --plot extrap.pdf    # columns: tau, E, dE; add --min-tau X after an outlier
+python scripts/teff_fit.py energy.txt --h <h*> --plot extrap.pdf    # columns: tau, E, dE; add --min-tau X after an outlier
 ```
 
-- **Form:** $E(\tau) = E_0 + a / (\tau + \tau_0)^2$, with $a > 0$ and $\tau_0 \ge 0$.
+- **Form:** $E(\tau) = E_0 + a / (\tau + \tau_0)^2$, with $a > 0$ and $\tau_0 \ge -h^*$ (see below).
   - The finite-$\tau$ error is a Casimir term between the two boundaries of the projection, where the reference state sits on both sides. Each soft mode contributes like a gas at temperature $1 / [2(\tau + \tau_0)]$.
   - The Fermi surface gives the power 2 in any dimension. 2D Goldstone modes give 3, which leads at half filling (`--p 3`). $\tau_0$ is the extrapolation length of the reference state.
+  - **Lower bound $\tau_0 \ge -h^*$** (`--h <h*>`, required). The factor next to the reference is the one-body half step $e^{-h H_\mathrm{MF}/2}$, in the ket and in the bra. With these two half steps the reference is still a Gaussian state, at nominal $\tau = h$, and the projection counts from that state.
+    - Counting from that state shifts $\tau$ by the constant $h$, which $\tau_0$ absorbs, so only the bound changes. The script marks when the $\tau_0$ interval of the profile reaches the bound: the bound then cuts the error of $E_0$, or moves $E_0$ if the best $\tau_0$ sits on it.
   - The paper's $E_0 + a T^{D+1} + b T^{D+2}$ ($D = 1, 2$) is a truncated expansion of this form.
   - In a known-answer test (free fermions, BCS reference, exact projection, $\tau = 0.7$ to 1.6), this form put $E_0$ within 1 to 12 % of the remaining error. The paper's forms missed by 26 to 43 % ($D = 1$) and 63 to 73 % ($D = 2$).
   - The script also fits the paper's forms. Use them as a comparison only, and never turn their spread into an error bar.

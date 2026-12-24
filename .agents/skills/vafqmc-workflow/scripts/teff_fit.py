@@ -1,7 +1,7 @@
 """
 Zero-T_eff extrapolation of a VAFQMC tau series with the shifted power law
 
-    E(tau) = E0 + a / (tau + tau0)^p,    a > 0,  tau0 >= 0,
+    E(tau) = E0 + a / (tau + tau0)^p,    a > 0,  tau0 >= -h,
 
 and the statistical error of E0 from the profile likelihood (all three parameters free).
 
@@ -9,8 +9,14 @@ p = 2: the Fermi-surface term, leading for a doped system in any dimension (defa
 p = 3: 2D Goldstone modes, the leading term at half filling (charge gap).
 tau0 is the extrapolation length of the mean-field reference. At fixed (tau0, p) the model is linear in (E0, a), so
 chi^2 is scanned on a tau0 grid and the rest is exact. The statistical error is the half width of the E0 range of all
-(E0, a, tau0 >= 0) with chi^2 <= chi^2_min + s^2, s^2 = max(1, chi^2_min / dof). The error at a fixed tau0 is several
-times smaller, because E0 and tau0 are nearly degenerate: don't quote it.
+(E0, a, tau0 >= -h) with chi^2 <= chi^2_min + s^2, s^2 = max(1, chi^2_min / dof). The error at a fixed tau0 is
+several times smaller, because E0 and tau0 are nearly degenerate: don't quote it.
+
+Lower bound tau0 >= -h (--h, required for a profile), with h the slice length of the series (h* for stretched
+measurements). With equal steps h, the factor next to the reference is the one-body half step exp(-h H_MF / 2), in the
+ket and in the bra. The reference with these two half steps is still a Gaussian state, at nominal tau = h, and the
+projection counts from that state. The script marks when the tau0 interval of the profile reaches the bound: then the
+bound cuts the error of E0 (and moves E0 if the best tau0 sits on it).
 
 For comparison only (never as an error bar), the paper's truncated forms E0 + a T^(D+1) + b T^(D+2), T = 1/tau,
 D = 1 and 2, and the shifted form with p = 3 are fitted too.
@@ -26,17 +32,24 @@ point against the fit of the other points (with that fit's band). If it is clear
 refit.
 
 Usage:
-    python teff_fit.py points.txt [--p 2] [--min-tau X] [--plot extrap.pdf]                 # energy
-    python teff_fit.py obs.txt --p 1 --any-sign --tau0 LO HI [--min-tau X]                  # other observable
+    python teff_fit.py points.txt --h H [--p 2] [--min-tau X] [--plot extrap.pdf]  # energy, H = h* of the series
+    python teff_fit.py obs.txt --p 1 --any-sign --tau0 LO HI [--min-tau X]        # other observable
 points.txt: columns tau, value, error, '#' comments allowed.
-Also importable: fit(tau, e, de, p, tau0_grid, positive), curve(res, tau), band(res, tau), report(...).
+Also importable: fit(tau, e, de, p, tau0_grid, positive), make_tau0_grid(h), curve(res, tau), band(res, tau),
+report(...).
 """
 
 import argparse
 
 import numpy as np
 
-TAU0_GRID = np.linspace(0.0, 3.0, 3001)
+TAU0_MAX = 3.0
+
+
+def make_tau0_grid(h, tau0_max=TAU0_MAX, step=1e-3):
+    """The tau0 grid of the profile, from the lower bound -h (h = h* of the series, see the module docstring) to
+    tau0_max."""
+    return np.linspace(-h, tau0_max, int(round((tau0_max + h) / step)) + 1)
 
 
 def linfit(tau, e, de, tau0, p):
@@ -47,11 +60,14 @@ def linfit(tau, e, de, tau0, p):
     return c, cov, float(np.sum((A @ c - e / de) ** 2))
 
 
-def fit(tau, e, de, p=2.0, tau0_grid=TAU0_GRID, positive=True):
+def fit(tau, e, de, p, tau0_grid, positive=True):
     """Best fit over the tau0 grid and the profile-likelihood interval [lo, hi] of E0; stat = (hi - lo) / 2.
     positive: require a > 0 (the energy decreases with tau); False for other observables."""
     tau, e, de = (np.asarray(x, float) for x in (tau, e, de))
     tau0_grid = np.atleast_1d(np.asarray(tau0_grid, float))
+    if np.min(tau) + np.min(tau0_grid) <= 0:
+        raise ValueError(f"tau + tau0 must stay positive: tau0 >= {np.min(tau0_grid):g} reaches the point at "
+                         f"tau = {np.min(tau):g}")
     scan = []
     for t0 in tau0_grid:
         c, cov, chi2 = linfit(tau, e, de, t0, p)
@@ -71,7 +87,8 @@ def fit(tau, e, de, p=2.0, tau0_grid=TAU0_GRID, positive=True):
             t0lo, t0hi = min(t0lo, t0_), max(t0hi, t0_)
     return dict(p=p, E0=c[0], a=c[1], tau0=t0, chi2=chi2, dof=dof, s2=s2, lo=lo, hi=hi, stat=0.5 * (hi - lo),
                 tau0_range=(t0lo, t0hi), fixed_tau0=float(np.sqrt(cov[0, 0])),
-                at_edge=bool(len(tau0_grid) > 1 and t0 >= tau0_grid[-1]), scan=scan)
+                at_edge=bool(len(tau0_grid) > 1 and t0 >= tau0_grid[-1]),
+                at_bound=bool(len(tau0_grid) > 1 and t0lo <= tau0_grid[0]), scan=scan)
 
 
 def curve(res, tau):
@@ -93,7 +110,7 @@ def band(res, tau):
     return lo, hi
 
 
-def report(tau, e, de, p=2.0, label="", tau0_grid=TAU0_GRID, positive=True):
+def report(tau, e, de, p, label, tau0_grid, positive=True):
     """Fit, print the extrapolated value with its statistical error, and return the `fit` dict."""
     r = fit(tau, e, de, p, tau0_grid, positive)
     u = 1e5
@@ -106,7 +123,8 @@ def report(tau, e, de, p=2.0, label="", tau0_grid=TAU0_GRID, positive=True):
         print(f"  statistical error (profile over tau0 = {np.min(tau0_grid):g} .. {np.max(tau0_grid):g}, "
               f"s^2 = {r['s2']:.2f}): -{(r['E0'] - r['lo']) * u:.1f} / +{(r['hi'] - r['E0']) * u:.1f} e-5   "
               f"[at fixed tau0, not to be quoted: {r['fixed_tau0'] * u:.1f} e-5]")
-        print(f"  tau0 interval of the profile: {r['tau0_range'][0]:.3f} .. {r['tau0_range'][1]:.3f}")
+        print(f"  tau0 interval of the profile: {r['tau0_range'][0]:.3f} .. {r['tau0_range'][1]:.3f}"
+              + (f"  (reaches the lower bound {np.min(tau0_grid):g}, which cuts the error)" if r["at_bound"] else ""))
     else:
         print(f"  error at the fixed tau0 = {r['tau0']:g} (s^2 = {r['s2']:.2f}): {r['stat'] * u:.1f} e-5; it leaves out "
               "the uncertainty of tau0: prefer --tau0 LO HI")
@@ -148,11 +166,18 @@ def main():
     ap.add_argument("--min-tau", type=float, default=0.0, help="drop points below this tau")
     ap.add_argument("--tau0", type=float, nargs="+", default=None,
                     help="fix tau0 (one value) or profile it over [LO, HI] (two values), e.g. from the energy fit")
+    ap.add_argument("--h", type=float, default=None,
+                    help="slice length of the series (h* of the finals): the profile has tau0 >= -h; required "
+                         "unless --tau0 is given")
     ap.add_argument("--any-sign", action="store_true", help="allow a < 0 (observables other than the energy)")
     ap.add_argument("--plot", default="")
     a = ap.parse_args()
+    if a.tau0 is not None and a.h is not None:
+        raise SystemExit("--tau0 sets the tau0 range itself: don't combine it with --h")
     if a.tau0 is None:
-        grid = TAU0_GRID
+        if a.h is None:
+            raise SystemExit("give --h, the h* of the series: the lower bound of tau0 is -h*")
+        grid = make_tau0_grid(a.h)
     elif len(a.tau0) == 1:
         grid = np.array(a.tau0)
     else:
@@ -175,7 +200,7 @@ def main():
         return
     print("comparison only (a spread of forms is not an error bar):")
     other = 3.0 if a.p != 3 else 2.0
-    r2 = fit(tau, e, de, other)
+    r2 = fit(tau, e, de, other, grid)
     print(f"  shifted p = {other:g}: E0 = {r2['E0']:.6f}({r2['stat'] * 1e6:.0f}e-6), chi2/dof = {r2['chi2']:.2f}/{r2['dof']}")
     for D in (1, 2):
         E0, dE0, chi2, dof = truncated(tau, e, de, D)
