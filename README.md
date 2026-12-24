@@ -21,7 +21,7 @@ pip install -e .            # or pip install -e ".[test]" to run the tests
 
 For GPUs, install the CUDA build of JAX that matches your driver, e.g. `pip install -U "jax[cuda13]"`.
 
-Requirements: Python 3.11-3.13, `jax>=0.8`, `equinox`, `quantax>=0.4.1,<0.5` and `fermix>=0.2.0`.
+Requirements: Python 3.12-3.13, `jax>=0.8`, `equinox`, `quantax>=0.4.1,<0.5` and `fermix>=0.2.0`.
 
 ## Fermion mean-field
 

@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.12", "3.13"]
     env:
       JAX_PLATFORMS: cpu
       # 4 emulated devices, as in AGENTS.md. The suite is dominated by XLA

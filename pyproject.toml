@@ -8,14 +8,13 @@ name = "quantax-extension"
 version = "0.1.0"
 description = "Extensions of quantax: variational auxiliary-field quantum Monte Carlo (VAFQMC) on GPUs with JAX, and fermionic mean-field states"
 readme = "README.md"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.12,<3.14"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Ao Chen", email = "chenao.phys@gmail.com" }]
 keywords = ["jax", "quantum monte carlo", "auxiliary field", "hubbard model", "variational monte carlo", "hartree-fock"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Physics",
@@ -44,7 +43,7 @@ include = ["quantax_extension*"]
 testpaths = ["tests"]
 
 [tool.black]
-target-version = ["py311", "py312", "py313"]
+target-version = ["py312", "py313"]
 
 [tool.pyright]
 include = ["quantax_extension", "tests"]
