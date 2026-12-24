@@ -227,7 +227,8 @@ class AFState:
         :param max_parallel:
             The maximum number of field configurations evaluated at a time on
             each device: ``None`` for no limit, an int for all evaluations, or a
-            tuple ``(forward chunk, backward chunk)``.
+            tuple ``(forward chunk, backward chunk)``. The forward chunk also
+            bounds the Markov chains that `AFSampler` sweeps at a time.
         :param param_file:
             A file saved by `AFState.save` to load the parameters from, and the
             inputs `mu` and `twist` if the model has them. The model has to be
@@ -285,6 +286,8 @@ class AFState:
 
     @property
     def forward_chunk(self) -> int | None:
+        """The largest number of field configurations per device in a forward
+        evaluation (measurements, and the sweeps of `AFSampler`)."""
         return self._forward_chunk
 
     @property

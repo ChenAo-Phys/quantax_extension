@@ -127,7 +127,7 @@ The reference state is the ground state of $H_\mathrm{MF}(\alpha_0)$, and the on
 - Near 0.05 it gives NaN within a few steps.
 - Train where the sign is good and measure at a longer $\tau$ (step 5).
 
-**Before production,** time one SR step and one sweep of the largest $n$ on the target devices, and check the memory at the chosen chains per device.
+**Before production,** time one SR step and one sweep of the largest $n$ on the target devices, and check the memory at the chosen chains per device. `--max-parallel forward,backward` (`max_parallel` of `AFState`) bounds the configurations that a device handles at a time: `forward` in sweeps and measurements, `backward` in gradients. If the chains per device don't fit, lower these numbers instead of using fewer chains. The chains stay the same, and chunks of 512 cost a few percent of the sweep time on 16x16.
 
 # 3. Train with shared projectors
 

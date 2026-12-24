@@ -13,7 +13,7 @@ from quantax.global_defs import get_subkeys
 from quantax.utils import shmap, to_distributed_array
 from .backend import Backend
 from .model import Shared, slogdet_inv_blocks
-from .state import AFState
+from .state import AFState, _chunked, _divisor
 
 
 @dataclass
@@ -285,7 +285,8 @@ def _sweep_side(
     one-body propagators is one matrix product with all chains stacked. With a
     batch of twists, the chains are ordered by twist and the propagation is one
     such product per twist (`_shared_matmul`). Everything else is done per chain,
-    so the decision to keep the carried inverse is still one for all chains.
+    so the decision to keep the carried inverse is still one for all chains of
+    the batch (of a chunk, in `sweep_fields`).
 
     :param basis: ``(phi_in_t, props, props_t)`` from `_sweep_basis`.
     :param F_other: The transposed state of the other side, ``(b, nocc, dim)``.
@@ -414,29 +415,10 @@ def _sweep_side(
     return jnp.moveaxis(s_new, 0, 1), F, keys, nacc, Oinv, res
 
 
-def sweep_fields(
-    backend: Backend,
-    shared: Shared,
-    x: jax.Array,
-    keydata: jax.Array,
-    nsweeps: jax.Array,
-    delay: int = 1,
-    refresh: int | None = None,
-):
-    """
-    ``nsweeps`` Metropolis sweeps of a batch of independent chains. One sweep
-    proposes a flip of every field of the ket and then of the bra. ``delay`` is
-    the number of sites that share one update of the inverse overlap matrices, see
-    `_flip_block`, and ``refresh`` the number of layers between two factorisations
-    of the overlap matrices, see `_sweep_side`. They change the cost and the
-    rounding errors, not the result.
-
-    :return: The new fields, the new key data and the acceptance count per chain.
-    """
+def _sweep_chains(backend, basis, lam, x, keydata, nsweeps, delay, refresh):
+    """`sweep_fields` of all chains at once, with ``basis`` from `_sweep_basis`."""
     keys = jr.wrap_key_data(keydata)
     s_ket, s_bra = x[:, 0], x[:, 1]
-    basis = _sweep_basis(backend, shared)
-    lam = shared.lam
     F_bra = _propagate_t(backend, lam, s_bra, basis[0], basis[2])
     nacc = jnp.zeros(x.shape[0], jnp.int32)
 
@@ -454,6 +436,69 @@ def sweep_fields(
     return jnp.stack([s_ket, s_bra], axis=1), jr.key_data(keys), nacc
 
 
+def sweep_fields(
+    backend: Backend,
+    shared: Shared,
+    x: jax.Array,
+    keydata: jax.Array,
+    nsweeps: jax.Array,
+    delay: int = 1,
+    refresh: int | None = None,
+    chunk: int | None = None,
+):
+    """
+    ``nsweeps`` Metropolis sweeps of a batch of independent chains. One sweep
+    proposes a flip of every field of the ket and then of the bra. ``delay`` is
+    the number of sites that share one update of the inverse overlap matrices, see
+    `_flip_block`, and ``refresh`` the number of layers between two factorisations
+    of the overlap matrices, see `_sweep_side`. They change the cost and the
+    rounding errors, not the result.
+
+    ``chunk`` bounds the number of chains swept at a time, each chunk for all
+    ``nsweeps`` sweeps. The memory of the sweep grows with the chains: the sweep
+    of one side holds the environments of all layers for every chain, ``(nlayers,
+    b, nocc, dim)`` per block. The last chunk is filled up with copies of the last
+    chain. With a batch of twists, as many whole twists are swept at a time as
+    have their chains in a chunk (a divisor of the twists, so that the sweep is
+    traced once), with the axis over these twists kept, and the chains of a single
+    twist are split into chunks when they exceed one. The chains are independent,
+    but the decision to keep the carried inverse (``refresh=None``) is taken for
+    all chains of a chunk, so the chunk too changes only the rounding errors.
+
+    :return: The new fields, the new key data and the acceptance count per chain.
+    """
+    lam = shared.lam
+
+    def chunked(shared, x, keydata):
+        basis = _sweep_basis(backend, shared)
+
+        def fn(x, keydata):
+            out = _sweep_chains(
+                backend, basis, lam, x, keydata, nsweeps, delay, refresh
+            )
+            return out, ()
+
+        return _chunked(fn, chunk, (x, keydata), (False, False))[0]
+
+    b = x.shape[0]
+    ntwist = 1 if shared.phi_in[0].ndim == 2 else shared.phi_in[0].shape[0]
+    group = ntwist if chunk is None else _divisor(ntwist, chunk // (b // ntwist))
+    if group == ntwist:
+        return chunked(shared, x, keydata)
+
+    # groups of `group` twists, one after the other; not `vmap` over the twists,
+    # which would turn the `lax.switch` of `_sweep_side` into a select
+    split = lambda a: a.reshape(ntwist // group, -1, *a.shape[1:])
+    parts = jax.tree.map(split, (shared.phi_in, shared.props, x, keydata))
+
+    def one(parts):
+        phi_in, props, x, keydata = parts
+        return chunked(Shared(phi_in, props, lam), x, keydata)
+
+    out = lax.map(one, parts)
+    return jax.tree.map(lambda a: a.reshape(b, *a.shape[2:]), out)
+
+
 class AFSampler:
     r"""
     Metropolis sampler of the auxiliary fields with probability
@@ -468,6 +513,11 @@ class AFSampler:
     products without changing the Markov chains, and they continue from one layer
     to the next, with a factorisation of the overlap matrix from scratch only when
     the carried inverse has drifted too far (or every ``refresh`` layers).
+
+    Every device sweeps at most `AFState.forward_chunk` of its chains at a time
+    (the forward chunk of ``max_parallel`` of the state), see `sweep_fields`. The
+    memory of a sweep grows with the chains, by the environments of all layers of
+    every chain, and the chunks change only the rounding errors.
     """
 
     def __init__(
@@ -559,21 +609,16 @@ class AFSampler:
         nsamples = x.shape[0]
         keys = jax.vmap(jr.fold_in, in_axes=(None, 0))(key, jnp.arange(nsamples))
         delay, refresh, backend = self._delay, self._refresh, model.backend
-        if model.ntwist is None:
-            fn = lambda shared, x, kd, n: sweep_fields(
-                backend, shared, x, kd, n, delay, refresh
-            )
-            fn = shmap(fn, in_axes=(None, 0, 0, None), out_axes=0)
-            x, _, nacc = fn(shared, x, jr.key_data(keys), nsweeps)
-            return x, jnp.sum(nacc)
+        chunk = self._state.forward_chunk
 
-        # A batch of twists: the states and propagators of the twists are
-        # distributed like the chains, which are ordered by twist.
         def sweep(lam, parts, x, kd, n):
             shared = Shared(parts[0], parts[1], lam)
-            return sweep_fields(backend, shared, x, kd, n, delay, refresh)
+            return sweep_fields(backend, shared, x, kd, n, delay, refresh, chunk)
 
-        sweep = shmap(sweep, in_axes=(None, 0, 0, 0, None), out_axes=0)
+        # With a batch of twists, the states and propagators of the twists are
+        # distributed like the chains, which are ordered by twist.
+        by_twist = None if model.ntwist is None else 0
+        sweep = shmap(sweep, in_axes=(None, by_twist, 0, 0, None), out_axes=0)
         parts = (shared.phi_in, shared.props)
         x, _, nacc = sweep(shared.lam, parts, x, jr.key_data(keys), nsweeps)
         return x, jnp.sum(nacc)

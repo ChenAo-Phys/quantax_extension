@@ -193,3 +193,35 @@ def test_carried_inverse(case):
         X, Y = np.asarray(X), np.asarray(Y)
         err = np.linalg.norm(X - Y, axis=(1, 2)) / np.linalg.norm(Y, axis=(1, 2))
         assert np.all(err < 1e-7), err  # the last layer is not corrected
+
+
+@pytest.mark.parametrize("case", ["det_doped", "bcs", "hfb"])
+def test_chunked_sweep(case):
+    """Chains swept in chunks, the last one filled up, are those of one batch, and
+    the temporary memory of the compiled sweep follows the chunk."""
+    model = build(case, 1.0)
+    backend, shared = model.backend, model.prepare()
+    nchains = 64
+    x = np.asarray(jr.randint(jr.key(5), (nchains, *model.field_shape), 0, 2)) * 2 - 1
+    x = x.astype(np.int8)
+    keys = jax.vmap(jr.fold_in, in_axes=(None, 0))(jr.key(6), np.arange(nchains))
+    keydata, n = jr.key_data(keys), np.int32(2)
+
+    def compiled(chunk):
+        # refresh=None: the decision to keep the carried inverse is one per chunk
+        fn = lambda x, kd, n: sweep_fields(backend, shared, x, kd, n, 2, None, chunk)
+        return jax.jit(fn).lower(x, keydata, n).compile()
+
+    def temp_size(fn):
+        stats = fn.memory_analysis()
+        assert stats is not None
+        return stats.temp_size_in_bytes
+
+    full = compiled(None)
+    ref = full(x, keydata, n)
+    for chunk in (5, 8, nchains):
+        part = compiled(chunk)
+        for u, v in zip(part(x, keydata, n), ref):
+            assert np.array_equal(u, v), chunk
+        if chunk < nchains:
+            assert temp_size(part) < temp_size(full) / 4, chunk

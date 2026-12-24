@@ -530,6 +530,27 @@ def test_sampler_with_two_twists_per_device():
         assert np.array_equal(swept[sl], chains), t
 
 
+@pytest.mark.parametrize("case", ["det", "bcs"])
+def test_sampler_sweeps_the_forward_chunk(case):
+    """The sampler sweeps the forward chunk of `max_parallel` at a time: the chains
+    of a twist in chunks (5), groups of one twist (12) or two twists (16, on one
+    device; the two twists of a device at once on 4 devices). The chains don't
+    change."""
+    model = build_twisted(case, TWISTS8)
+    key, n = jr.key(8), np.int32(2)
+
+    def swept(max_parallel):
+        state = vaq.AFState(model, max_parallel=max_parallel)
+        sampler = vaq.AFSampler(state, 8 * NPER, thermal_sweeps=0, delay=2)
+        xd = state._to_fields(_fields(state))
+        return sampler._sweep(state.model, state.prepare(), xd, key, n)
+
+    ref = swept(None)
+    for chunk in (5, 12, 16):
+        out = swept((chunk, 4))
+        assert np.array_equal(out[0], ref[0]) and int(out[1]) == int(ref[1]), chunk
+
+
 def test_prepare_is_computed_once_per_update():
     """The reference states and propagators of the twists are computed when the
     parameters or the inputs change, not by every sweep and measurement."""
