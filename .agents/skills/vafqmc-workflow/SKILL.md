@@ -60,7 +60,7 @@ The reference state is the ground state of $H_\mathrm{MF}(\alpha_0)$, and the on
 | uniform d-wave superconductor | `bcs` | $t'$, $\mu$, $\Delta_d$ | $t$, $t'$, $\mu$, $\Delta_d$ | Eq. (21) |
 | uniform antiferromagnet | `det` | $t'$, $\Delta_\mathrm{AF}$ | $t$, $t'$, $\Delta_\mathrm{AF}$ |  |
 | antiferromagnet with d-wave pairing | `bcs` | $t'$, $\mu$, $\Delta_\mathrm{AF}$, $\Delta_d$ | $t$, $t'$, $\mu$, $\Delta_\mathrm{AF}$, $\Delta_d$ | Eq. (21) |
-| stripe with d-wave pairing | `bcs` | $t_x$, $t_y$, $t'$, $\Delta_\mathrm{AF}$, $\mu$, $\Delta_x$ and $\Delta_y$, each a function of $r_x$ with period $W$ | the same form | Eq. (19) with $t'$ and pairing added |
+| stripe with d-wave pairing | `bcs` | $t_x$, $t_y$, $t'$, $\Delta_\mathrm{AF}$, $\mu$ and $\Delta_d$, each a function of $r_x$ with period $W$ | the same form | Eq. (19) with $t'$ and $\Delta_d$ added |
 
 - **$t$.** It sets the energy scale of $H_\mathrm{MF}(\alpha_0)$, so a uniform reference state has no $t$ parameter. The projector has one (`hopping(0.0, 1, name="t")`, a shift of the bare $t$): it sets the ratio of the kinetic part to the interaction in the projector. A stripe has $t_x(r_x)$ and $t_y(r_x)$ in the reference and in the projector (`stripe_terms(W)`, names `t_0` and `t_1`).
   - Only when the user asks to exclude the uniform $t$: `stripe_terms(W, hopping="fixed_t")` keeps $t_x + t_y$ at its bare mean, with $2W - 1$ hopping parameters: $t_d(r_x) = t_x(r_x) - t_y(r_x)$ (`t_d`, `hopping_anisotropy`) and the zero-mean modulation $t_x(r_x) + t_y(r_x) = 2t + \sum_k \beta_k v_k(r_x)$ on the $W - 1$ orthonormal real Fourier modes $v_k$ of period $W$ (`t_s`).
@@ -71,9 +71,9 @@ The reference state is the ground state of $H_\mathrm{MF}(\alpha_0)$, and the on
 - **$\Delta_\mathrm{AF}$.** Only for a state with magnetic order. Put it along $z$, the default of `stripe_terms` and `uniform_terms`: $S_z$ stays conserved, so `det` with spin blocks or `bcs` is enough. In a stripe it changes sign from one domain to the next.
 - **$\Delta_d$.** Only for a state with pairing. It makes the state grand canonical.
   - A uniform state has one amplitude $\Delta_d$, with $+\Delta_d$ on the x bonds and $-\Delta_d$ on the y bonds.
-  - A stripe breaks the symmetry between x and y, so the amplitudes on the x bonds and on the y bonds are separate functions of $r_x$, $\Delta_x(r_x)$ and $\Delta_y(r_x)$. Start them with opposite signs.
-  - `singlet_pairing(form="d", group=...)` alone ties $\Delta_y(r_x) = -\Delta_x(r_x)$. Adding `singlet_pairing(0.0, form="s", group=...)` with the same groups frees them.
-- **`hfb`.** Needed only when the user asks for pairing together with spin mixing: an in-plane or spiral magnetic order, or equal-spin triplet pairing.
+  - A stripe has $\Delta_d(r_x)$, a function of $r_x$ with period $W$, with $+\Delta_d(r_x)$ on the x bonds and $-\Delta_d(r_x)$ on the y bonds: `singlet_pairing(dwave, 1, "d", group=lambda xyz: xyz[axis + 1] % W, name="dwave")`, next to `stripe_terms(W)`.
+  - Do not split it into separate amplitudes $\Delta_x(r_x)$ and $\Delta_y(r_x)$ of the x and y bonds (an extra `singlet_pairing(form="s", group=...)`), although the stripe breaks the symmetry between x and y: they are unstable in training.
+- **`hfb`.** Needed only when the user asks for pairing together with spin mixing: an in-plane or spiral magnetic order, or equal-spin triplet pairing.  **With twists,** the spin twists lift the energy for in-plane magnetic order and triplet pairing.
 
 ## Open shell
 
@@ -102,7 +102,7 @@ The reference state is the ground state of $H_\mathrm{MF}(\alpha_0)$, and the on
 
 ## Number of slices $n$
 
-- Use $n = 3, \dots, n_\mathrm{max}$, never $n < 3$. $n_\mathrm{max}$ is the largest $n$ whose initial sign fits the sample budget below.
+- Use $n = 3, \dots, n_\mathrm{max}$, never $n < 3$. $n_\mathrm{max}$ is the largest $n$ whose sign fits the sample budget below.
 - Plan at least 4 points after the stretch of step 5, not counting a possible small-$\tau$ outlier, because the energy fit has 3 parameters.
 - If fewer than 4 points remain, do not fit. A smaller $h$ puts more slices below the same sign limit: suggest it to the user, and let the user decide.
 
@@ -115,7 +115,8 @@ The reference state is the ground state of $H_\mathrm{MF}(\alpha_0)$, and the on
 
 **Rounding:**
 - Take $N_s = k \, n_0$ with an integer $k \approx 1/\langle S \rangle^2$, so that $N_s$ stays a multiple of $n_0$.
-- Drop an $n$ whose $1/\langle S \rangle^2$ exceeds the largest affordable $k$ by more than a factor $\sqrt{2}$. With at most $16 n_0$, that means $\langle S \rangle < 0.21$.
+- $1/\langle S \rangle^2$ shouldn't exceed the largest affordable $k$ by more than a factor $\sqrt{2}$ during optimization. With at most $16 n_0$, that means $\langle S \rangle \gtrsim 0.2$.
+- Considering the drop of sign during optimization, it should be $\langle S \rangle \gtrsim 0.4$ in the beginning and $\langle S \rangle \gtrsim 0.3$ after shared training (step 3).
 
 **With twists,** use a $16 \times 16$ twist mesh (`--nt 16`, 256 twists) by default. The chains are split evenly over the twists, $m$ chains per twist:
 - Every device holds whole twists, so the number of devices must divide the number of twists (`AFState.check_batch`).
@@ -182,9 +183,9 @@ tau_point.py --measure-only --load <run>/params_avg.eqx --h <h> [--per-slice-par
 
 A longer $h$ stretches every factor with the same generators, and $\cosh\lambda = e^{hU/2}$ is recomputed, so the energy stays variational. This gains projection at no training cost.
 
-1. **Scan.** Locate $h^*$, where $\langle S \rangle \approx 0.05$, on the fine-tuned parameters of the largest $n$. A short test suffices.
+1. **Scan.** Locate $h^*$, where $\langle S \rangle \approx 0.1$, on the fine-tuned parameters of the largest $n$. A short test suffices.
    - Run several $h$ above the training $h$, with the chains of the fine tune and about 100 sweeps each.
-   - $\ln \langle S \rangle$ is close to linear in $h$. Interpolate it to $\langle S \rangle = 0.05$.
+   - $\ln \langle S \rangle$ is close to linear in $h$. Interpolate it to $\langle S \rangle = 0.1$.
    - If $E$ rises noticeably with $h$, take the $h$ with the lowest $E$ as $h^*$ instead.
 2. **Finals.** Measure every $n$ at $h^*$ ($\tau = 2 n h^*$) with its fine-tuned parameters and the chain count of its fine tune. These points enter the fit, so measure every quantity of interest here.
    - **Sweeps.** Measure the sign of every $n$ over about 100 sweeps first. Then give each $n$ the number of sweeps that its target error needs (the error scaling below).
