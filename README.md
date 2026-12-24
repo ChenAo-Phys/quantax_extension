@@ -35,8 +35,8 @@ The energy of a mean-field state follows exactly from its one-body density matri
 | `BCS_State` | `BCS` (from quantax) | singlet BCS state |
 | `GeneralPfState` | `GeneralPf` (from quantax) | general Pfaffian (Hartree-Fock-Bogoliubov) state |
 
-- `get_step(H)` gives the exact energy gradient, and `state.energy` the energy before the step.
-- `get_loss_fn(H)` gives the energy as a function of the parameters, for optimizers like BFGS.
+- `minimize(H)` finds a local minimum of the energy by an L-BFGS preconditioned with the mean-field orbital energies, usually in tens to a few hundred steps. Start from several initial states if the energy has several minima.
+- `get_step(H)` gives the exact energy gradient, and `get_loss_fn(H)` the energy as a function of the parameters, for other optimizers.
 - `mf_expectation(op)` measures any quantax operator exactly. Spin operators are mapped to Abrikosov fermions.
 - The states are `quantax.state.Variational` states of their models, so a trained state can also be sampled.
 - Without a model, the determinant states start from the Fermi sea and the paired states from on-site singlets at half filling, both with 10% noise. The models of quantax start from random parameters instead, which suits Monte Carlo at a fixed particle number but not a mean-field optimization, where the scale of the pairing matrix sets the density. `fmf.fermi_sea()` gives the orbital matrix of the Fermi sea, e.g. for `qtx.model.GeneralDet(U=fmf.fermi_sea())`, and `fmf.lattice_orbitals()` all plane-wave orbitals of the lattice.
@@ -55,15 +55,14 @@ qtx.sites.Grid((16, 4), particle_type="spinful_fermion", Nparticles=(28, 28))
 H = qtx.operator.Hubbard(U=3)
 
 state = fmf.GeneralDetState()  # starts from the Fermi sea
-for it in range(1000):
-    step = state.get_step(H)
-    state.update(0.1 * step)
+result = state.minimize(H)
+print(result.energies[-1], result.nsteps, result.converged)
 print(state.mf_expectation(H))
 ```
 
 ### Examples
 
-- [`examples/fermion_mf.ipynb`](examples/fermion_mf.ipynb): Hartree-Fock of the 16x4 Hubbard model at 1/8 doping, and BCS and Pfaffian states of the attractive Hubbard model, refined by BFGS, with the charge, spin and pairing densities. It needs `optimistix` and matplotlib.
+- [`examples/fermion_mf.ipynb`](examples/fermion_mf.ipynb): Hartree-Fock of the 16x4 Hubbard model at 1/8 doping, and BCS and Pfaffian states of the attractive Hubbard model, with the charge, spin and pairing densities. It needs matplotlib.
 
 ## VAFQMC
 

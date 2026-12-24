@@ -18,6 +18,7 @@ from quantax.model import (
 )
 from .orbitals import lattice_orbitals, fermi_sea
 from .wick import WickTerms, wick_terms, wick_expectation, contraction_matrix
+from .minimize import MinimizeResult
 from .state import (
     MeanFieldFermionState,
     GeneralDetState,

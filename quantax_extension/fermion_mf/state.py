@@ -19,6 +19,7 @@ import jax.random as jr
 import equinox as eqx
 from quantax.global_defs import get_sites, get_subkeys, get_default_dtype
 from quantax.state import Variational
+from quantax.utils import filter_tree_map, to_replicated_array
 from quantax.model import (
     GeneralDet,
     RestrictedDet,
@@ -26,6 +27,8 @@ from quantax.model import (
     GeneralPf,
     BCS,
 )
+from .density import det_projector, pair_projector, _hc
+from .minimize import MinimizeResult, minimize
 from .orbitals import fermi_sea, _spin_numbers
 from .wick import WickTerms, contraction_matrix, wick_expectation, wick_terms
 
@@ -70,7 +73,8 @@ class MeanFieldFermionState(Variational):
 
     @property
     def energy(self) -> ArrayLike | None:
-        """The energy in the previous optimization step."""
+        """The energy in the previous optimization step, i.e. before the last `get_step`
+        or after the last `minimize`."""
         return self._energy
 
     @classmethod
@@ -86,6 +90,23 @@ class MeanFieldFermionState(Variational):
 
         :return:
             One-body density matrix.
+        """
+        raise NotImplementedError
+
+    @classmethod
+    def _matrices(cls, model: Any) -> tuple[jax.Array, ...]:
+        """The matrices of the model that define the state, linear in the parameters:
+        the orbitals of a determinant, one matrix per block, or the pairing matrix."""
+        raise NotImplementedError
+
+    @classmethod
+    def _rho_from_projectors(
+        cls, *projectors: jax.Array
+    ) -> jax.Array | tuple[jax.Array, jax.Array]:
+        """
+        The density matrices as in `rho_from_model`, from the projectors on the occupied
+        orbitals of every matrix of `_matrices`. The projector of a paired state is the
+        one of `pair_projector`, as a single matrix.
         """
         raise NotImplementedError
 
@@ -155,6 +176,45 @@ class MeanFieldFermionState(Variational):
         g, _ = jfu.ravel_pytree(g)
         return g.conj()
 
+    def minimize(
+        self, hamiltonian: Operator, maxiter: int = 1000, tol: float = 1e-10
+    ) -> MinimizeResult:
+        """
+        Minimise the energy from the current parameters by a preconditioned L-BFGS, and
+        update the state. This needs far fewer steps than gradient descent with
+        `get_step`: the energy differences between the empty and the occupied orbitals
+        give the initial inverse Hessian.
+
+        The result is a local minimum, which depends on the starting point if the energy
+        has several of them. A start with a symmetry keeps it, so break the symmetries of
+        the starting model by some noise, as the default models do.
+
+        Without pairing at the minimum, the pairing matrix ``F`` of a paired state is
+        infinite. It ends with large but finite entries then.
+
+        :param hamiltonian:
+            The Hamiltonian, a Hermitian operator.
+
+        :param maxiter:
+            The maximum number of steps. A warning tells when it is reached.
+
+        :param tol:
+            The minimisation stops when the estimated distance of the energy to the
+            minimum is below ``tol``, or when the energy only changes by rounding errors.
+            Very soft modes, e.g. the sliding of a stripe along the lattice, are missed
+            by the estimate and can leave an error of a few 1e-9 of the energy. Use
+            ``tol=0`` to continue to the rounding errors, in 2-3 times as many steps.
+
+        :return:
+            The energies of all steps, the number of steps and whether the minimisation
+            converged.
+        """
+        terms = wick_terms(hamiltonian)
+        model, result = minimize(type(self), self.model, terms, maxiter, tol)
+        self._model = filter_tree_map(to_replicated_array, model)
+        self._energy = jnp.asarray(result.energies[-1])
+        return result
+
 
 class GeneralDetState(MeanFieldFermionState):
     """Determinant mean-field state, a wrapper of `~quantax.model.GeneralDet`.
@@ -181,10 +241,17 @@ class GeneralDetState(MeanFieldFermionState):
         :return:
             One-body density matrix.
         """
-        U = model.U_full
-        inv = jnp.linalg.inv(U.conj().T @ U)
-        # U (U^+ U)^-1 U^+ is <c_j^+ c_i>
-        return (U @ inv @ U.conj().T).T
+        return cls._rho_from_projectors(det_projector(model.U_full))
+
+    @classmethod
+    def _matrices(cls, model: GeneralDet) -> tuple[jax.Array, ...]:
+        return (model.U_full,)
+
+    @classmethod
+    def _rho_from_projectors(cls, *projectors: jax.Array) -> jax.Array:
+        (P,) = projectors
+        # P is <c_j^+ c_i>
+        return P.T
 
 
 class RestrictedDetState(MeanFieldFermionState):
@@ -212,12 +279,16 @@ class RestrictedDetState(MeanFieldFermionState):
         :param model:
             The mean-field model.
         """
-        U = model.U_full
-        inv = jnp.linalg.inv(U.conj().T @ U)
-        rho0 = (U @ inv @ U.conj().T).T
-        zeros = jnp.zeros_like(rho0)
-        rho = jnp.block([[rho0, zeros], [zeros, rho0]])
-        return rho
+        return cls._rho_from_projectors(det_projector(model.U_full))
+
+    @classmethod
+    def _matrices(cls, model: RestrictedDet) -> tuple[jax.Array, ...]:
+        return (model.U_full,)
+
+    @classmethod
+    def _rho_from_projectors(cls, *projectors: jax.Array) -> jax.Array:
+        (P,) = projectors
+        return jax.scipy.linalg.block_diag(P.T, P.T)
 
 
 class UnrestrictedDetState(MeanFieldFermionState):
@@ -247,14 +318,16 @@ class UnrestrictedDetState(MeanFieldFermionState):
             The mean-field model.
         """
         Uup, Udn = model.U_full
-        inv_up = jnp.linalg.inv(Uup.conj().T @ Uup)
-        rho_up = (Uup @ inv_up @ Uup.conj().T).T
-        inv_dn = jnp.linalg.inv(Udn.conj().T @ Udn)
-        rho_dn = (Udn @ inv_dn @ Udn.conj().T).T
-        zeros_up = jnp.zeros((rho_up.shape[0], rho_dn.shape[1]), dtype=rho_up.dtype)
-        zeros_dn = jnp.zeros((rho_dn.shape[0], rho_up.shape[1]), dtype=rho_dn.dtype)
-        rho = jnp.block([[rho_up, zeros_up], [zeros_dn, rho_dn]])
-        return rho
+        return cls._rho_from_projectors(det_projector(Uup), det_projector(Udn))
+
+    @classmethod
+    def _matrices(cls, model: UnrestrictedDet) -> tuple[jax.Array, ...]:
+        return tuple(model.U_full)
+
+    @classmethod
+    def _rho_from_projectors(cls, *projectors: jax.Array) -> jax.Array:
+        Pup, Pdn = projectors
+        return jax.scipy.linalg.block_diag(Pup.T, Pdn.T)
 
 
 class GeneralPfState(MeanFieldFermionState):
@@ -293,12 +366,25 @@ class GeneralPfState(MeanFieldFermionState):
         :param model:
             The mean-field model.
         """
-        F = model.F_full
-        I = jnp.eye(F.shape[0])
-        # rho_ij = <c_j c_i^+>
-        rho_ = jnp.linalg.inv(I + F.conj().T @ F)
-        rho = I - rho_
-        kappa = rho_ @ F.conj()
+        _, K, R = pair_projector(model.F_full)
+        # R_ij = <c_j c_i^+>
+        return jnp.eye(R.shape[0], dtype=R.dtype) - R, -_hc(K)
+
+    @classmethod
+    def _matrices(cls, model: GeneralPf) -> tuple[jax.Array, ...]:
+        return (model.F_full,)
+
+    @classmethod
+    def _rho_from_projectors(
+        cls, *projectors: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        (P,) = projectors
+        # Q^T = 1 - R and K = -K^T for an antisymmetric F. The average of both makes the
+        # derivative in P respect the particle-hole symmetry.
+        M = P.shape[0] // 2
+        Q, K, R = P[:M, :M], P[:M, M:], P[M:, M:]
+        rho = (Q.T + jnp.eye(M, dtype=P.dtype) - R) / 2
+        kappa = (K.conj() - _hc(K)) / 2
         return rho, kappa
 
 
@@ -334,16 +420,26 @@ class BCS_State(MeanFieldFermionState):
         :param model:
             The mean-field model.
         """
-        F = model.F_full
-        I = jnp.eye(F.shape[0], dtype=F.dtype)
-        O = jnp.zeros_like(I)
-        rho_1 = jnp.linalg.inv(I + F.conj() @ F.T)
-        rho_2 = jnp.linalg.inv(I + F.conj().T @ F)
+        return cls._rho_from_blocks(*pair_projector(model.F_full))
 
-        rho1 = I - rho_1
-        rho2 = I - rho_2
-        rho = jnp.block([[rho1, O], [O, rho2]])
-        kappa1 = rho_1 @ F.conj()
-        kappa2 = -rho_2 @ F.conj().T
-        kappa = jnp.block([[O, kappa1], [kappa2, O]])
+    @classmethod
+    def _matrices(cls, model: BCS) -> tuple[jax.Array, ...]:
+        return (model.F_full,)
+
+    @classmethod
+    def _rho_from_projectors(
+        cls, *projectors: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        (P,) = projectors
+        N = P.shape[0] // 2
+        return cls._rho_from_blocks(P[:N, :N], P[:N, N:], P[N:, N:])
+
+    @classmethod
+    def _rho_from_blocks(
+        cls, Q: jax.Array, K: jax.Array, R: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        """The density matrices from the blocks of `pair_projector`."""
+        I, O = jnp.eye(Q.shape[0], dtype=Q.dtype), jnp.zeros_like(Q)
+        rho = jax.scipy.linalg.block_diag(Q.T, I - R)
+        kappa = jnp.block([[O, K.conj()], [-_hc(K), O]])
         return rho, kappa
