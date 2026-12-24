@@ -14,6 +14,7 @@ from .meanfield import (
     chemical_potential,
     spin_field,
     hopping,
+    hopping_anisotropy,
     singlet_pairing,
     stripe_terms,
     uniform_terms,

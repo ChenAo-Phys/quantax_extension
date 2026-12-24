@@ -94,9 +94,9 @@ qtx.sites.Square(4, Nparticles=(8, 8), particle_type="spinful_fermion")
 H = qtx.operator.Hubbard(4.0)
 
 # reference: ground state of the kinetic term plus an antiferromagnetic field;
-# projector: the kinetic term plus a trainable chemical potential
+# projector: the kinetic term plus a trainable antiferromagnetic field
 model = vaq.VAFQMC(
-    H, tau=1.0, reference=vaq.uniform_terms(af=0.3), projector=vaq.uniform_terms()
+    H, tau=1.0, reference=vaq.uniform_terms(af=0.3), projector=vaq.uniform_terms(af=0.0)
 )
 
 state = vaq.AFState(model)

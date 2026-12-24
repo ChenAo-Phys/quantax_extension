@@ -214,6 +214,78 @@ def hopping(
     return MFTerm(name, _init_values(init, ngroups), np.array(idx), np.array(coef))
 
 
+def hopping_anisotropy(
+    init: ArrayLike = 0.0, group: _Group = None, name: str = "t_d"
+) -> MFTerm:
+    r"""
+    The difference :math:`t_d = t_x - t_y` of the nearest-neighbor hoppings along
+    the two axes of a 2D lattice, as a shift of the bare one:
+    :math:`t_x \to t_x + t_d / 2` on the bonds along axis 0 and
+    :math:`t_y \to t_y - t_d / 2` on those along axis 1, so that :math:`t_x + t_y`
+    stays at its bare value.
+
+    `stripe_terms` with ``hopping="fixed_t"`` uses it, with the zero-mean
+    modulation of :math:`t_x + t_y`, to keep the uniform hopping at its bare value.
+
+    :param init: Initial values, a scalar or one value per group.
+    :param group:
+        The parameter of each bond, given by the label of its site ``i`` from which
+        the bond points in the positive direction. See `chemical_potential`.
+    """
+    if check_lattice().ndim != 2:
+        raise ValueError("`hopping_anisotropy` needs a 2D lattice.")
+    tx, ty = hopping(init, 1, 0, group), hopping(init, 1, 1, group)
+    return MFTerm(
+        name,
+        tx.init,
+        np.concatenate([tx.h_idx, ty.h_idx]),
+        np.concatenate([0.5 * tx.h_coef, -0.5 * ty.h_coef]),
+    )
+
+
+_hopping = hopping  # `stripe_terms` has an argument of this name
+
+
+def _zero_mean_modes(W: int) -> np.ndarray:
+    r"""The ``W - 1`` real Fourier modes of period ``W`` with zero mean, as orthonormal
+    columns of shape ``(W, W - 1)``: :math:`\cos(2 \pi k r / W)` and
+    :math:`\sin(2 \pi k r / W)` for :math:`k = 1, \dots, \lfloor W/2 \rfloor`, without
+    the sine that vanishes at :math:`k = W / 2`."""
+    r = np.arange(W)
+    cols = []
+    for k in range(1, W // 2 + 1):
+        cols.append(np.cos(2 * np.pi * k * r / W))
+        if 2 * k != W:
+            cols.append(np.sin(2 * np.pi * k * r / W))
+    V = np.array(cols, dtype=np.float64).reshape(-1, W).T
+    return V / np.linalg.norm(V, axis=0)
+
+
+def _zero_mean(
+    terms: Sequence[MFTerm], W: int, name: str, scale: float = 1.0
+) -> MFTerm:
+    r"""The terms with one parameter per group :math:`r = 0, \dots, W - 1`, all
+    driven by one profile of zero mean,
+    :math:`\alpha(r) = \sum_k \gamma_k v_k(r)` on the modes :math:`v_k` of
+    `_zero_mean_modes`, times ``scale``: the ``W - 1`` parameters
+    :math:`\gamma_k`. The uniform part of the profile is left out. The initial
+    values are those of the first term with their mean removed,
+    :math:`\gamma = V^T \alpha_0`."""
+    V = _zero_mean_modes(W)
+    idx, coef = [], []
+    for term in terms:
+        if term.nparams != W:
+            raise ValueError(
+                f"A term with {W} parameters is needed, got {term.nparams}."
+            )
+        for (r, a, b), c in zip(term.h_idx, term.h_coef):
+            for k in np.flatnonzero(np.abs(V[r]) > 1e-12):
+                idx.append((k, a, b))
+                coef.append(scale * V[r, k] * c)
+    init = V.T @ np.asarray(terms[0].init, dtype=np.float64)
+    return MFTerm(name, init, np.array(idx).reshape(-1, 3), np.array(coef))
+
+
 def singlet_pairing(
     init: ArrayLike = 0.0,
     n_neighbor: int = 1,
@@ -268,16 +340,36 @@ def stripe_terms(
     af: ArrayLike = 0.0,
     mu: ArrayLike = 0.0,
     axis: int = 0,
-    hopping_terms: bool = True,
+    hopping: str | None = "xy",
     tprime: ArrayLike | None = 0.0,
 ) -> list[MFTerm]:
     r"""
-    The stripe parametrisation of Eq. (19) of the VAFQMC paper, with ``4 W``
-    parameters depending on the coordinate :math:`r_x` along ``axis`` only: the
-    hoppings :math:`t_x(r_x), t_y(r_x)` (as shifts of the bare ones), the
-    antiferromagnetic field :math:`\Delta_\mathrm{AF}(r_x) (-1)^{r_x + r_y}` with
+    The stripe parametrisation of Eq. (19) of the VAFQMC paper, with the parameters
+    depending on the coordinate :math:`r_x` along ``axis`` only, all with period
+    ``W``: the nearest-neighbor hoppings :math:`t_x(r_x), t_y(r_x)` (as shifts of the
+    bare ones), the antiferromagnetic field
+    :math:`\Delta_\mathrm{AF}(r_x) (-1)^{r_x + r_y}` with
     :math:`\Delta_\mathrm{AF}(r_x + W) = -\Delta_\mathrm{AF}(r_x)`, and the chemical
-    potential :math:`\mu(r_x)`, all with period ``W``.
+    potential :math:`\mu(r_x)`.
+
+    At fixed particle number (a lattice with ``Nparticles``), a uniform chemical
+    potential only adds a constant to the reference Hamiltonian and a constant
+    factor to the projector, so it is left out: :math:`\mu(r_x)` is then a profile
+    on the ``W - 1`` orthonormal real Fourier modes of period ``W`` and zero mean,
+    ``W - 1`` parameters named ``mu``. A grand-canonical lattice
+    keeps the ``W`` values of :math:`\mu(r_x)`.
+
+    ``hopping="fixed_t"`` keeps the uniform nearest-neighbor hopping :math:`t` at its
+    bare value, for a state that should not vary it: in a projector, :math:`t` sets
+    the ratio of the kinetic part to the interaction, so leave it out only on
+    purpose. The ``2 W - 1`` hopping parameters are then
+
+    - the differences :math:`t_d(r_x) = t_x(r_x) - t_y(r_x)` (`hopping_anisotropy`),
+      ``W`` parameters named ``t_d``;
+    - the sums :math:`t_x(r_x) + t_y(r_x) = 2 t + s(r_x)`, with
+      :math:`s(r_x) = \sum_k \beta_k v_k(r_x)` on the ``W - 1`` orthonormal real
+      Fourier modes :math:`v_k` of period ``W`` and zero mean, ``W - 1`` parameters
+      :math:`\beta_k` named ``t_s``.
 
     By default ``W`` more parameters are added: the next-nearest-neighbor hopping
     :math:`t'(r_x)` (a shift of the bare one) on the bonds from :math:`r_x` to
@@ -285,11 +377,17 @@ def stripe_terms(
     diagonal bonds between the same two columns onto each other, so they share
     one parameter.
 
-    :param af, mu: Initial values, scalars or arrays of shape ``(W,)``.
-    :param hopping_terms: Whether to include the ``2 W`` hopping parameters.
+    :param af, mu:
+        Initial values, scalars or arrays of shape ``(W,)``. At fixed particle
+        number, the mean of ``mu`` is dropped.
+    :param hopping:
+        The nearest-neighbor hopping parameters: ``"xy"`` for the shifts
+        :math:`t_x(r_x), t_y(r_x)` of Eq. (19) (``2 W``, named ``t_0`` and ``t_1``),
+        ``"fixed_t"`` for :math:`t_d(r_x)` and :math:`\beta_k` with the uniform
+        :math:`t` fixed (``2 W - 1``, 2D lattices only), or ``None`` for none.
     :param tprime:
         Initial values of :math:`t'(r_x)`, a scalar or an array of shape ``(W,)``.
-        ``None`` leaves the term out, which gives Eq. (19) with ``4 W`` parameters.
+        ``None`` leaves the term out, as in Eq. (19).
     """
     lattice = check_lattice()
     if lattice.shape[axis + 1] % (2 * W) != 0 and lattice.boundary[axis] != 0:
@@ -299,13 +397,22 @@ def stripe_terms(
         )
     group = lambda xyz: xyz[axis + 1] % W
     domain = (-1.0) ** (lattice.xyz_from_index[:, axis + 1] // W)
-    terms = [
-        spin_field(af, group, "z", staggered=True, sign=domain, name="af"),
-        chemical_potential(mu, group),
-    ]
-    if hopping_terms:
+    terms = [spin_field(af, group, "z", staggered=True, sign=domain, name="af")]
+    mu_term = chemical_potential(mu, group)
+    if lattice.Nparticles is None:
+        terms.append(mu_term)
+    elif W > 1:  # at fixed particle number, only the modulation of mu acts
+        terms.append(_zero_mean([mu_term], W, "mu"))
+    if hopping == "xy":
         for ax in range(lattice.ndim):
-            terms.append(hopping(0.0, 1, ax, group, name=f"t_{ax}"))
+            terms.append(_hopping(0.0, 1, ax, group, name=f"t_{ax}"))
+    elif hopping == "fixed_t":
+        terms.append(hopping_anisotropy(0.0, group))
+        if W > 1:
+            t_x, t_y = (_hopping(0.0, 1, ax, group) for ax in (0, 1))
+            terms.append(_zero_mean([t_x, t_y], W, "t_s", scale=0.5))
+    elif hopping is not None:
+        raise ValueError("`hopping` should be 'xy', 'fixed_t' or None.")
     if tprime is not None:
         terms.append(_stripe_hopping(tprime, 2, W, axis, "tprime"))
     return terms
@@ -345,9 +452,15 @@ def uniform_terms(
     chemical potential, a next-nearest-neighbor hopping, a
     :math:`d_{x^2-y^2}` pairing on the nearest-neighbor bonds and a commensurate
     antiferromagnetic field. A term is left out if its initial value is ``None``.
+
+    There is no nearest-neighbor hopping parameter: it sets the energy scale of a
+    reference Hamiltonian. A projector gets it from ``hopping(0.0, 1, name="t")``,
+    where it sets the ratio of the kinetic part to the interaction. At fixed
+    particle number (a lattice with ``Nparticles``), the chemical potential has no
+    effect and is left out.
     """
     terms = []
-    if mu is not None:
+    if mu is not None and check_lattice().Nparticles is None:
         terms.append(chemical_potential(mu))
     if tprime is not None:
         terms.append(hopping(tprime, 2, name="tprime"))

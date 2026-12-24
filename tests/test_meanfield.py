@@ -1,4 +1,7 @@
+from typing import Any
+
 import numpy as np
+import equinox as eqx
 import pytest
 import quantax as qtx
 from quantax.operator import Hubbard
@@ -10,9 +13,11 @@ def test_stripe_terms():
     N, W = lat.Nsites, 4
     H = Hubbard(8.0)
     af = np.array([0.1, 0.3, 0.3, 0.1])
-    mf = vaq.mean_field(H, vaq.stripe_terms(W, af=af, mu=0.2))
-    assert mf.nparams == 5 * W  # with t'(r_x), the default
-    assert vaq.mean_field(H, vaq.stripe_terms(W, tprime=None)).nparams == 4 * W
+    mu = np.array([0.2, 0.5, -0.1, 0.4])
+    mf = vaq.mean_field(H, vaq.stripe_terms(W, af=af, mu=mu))
+    # af, mu without its uniform part, t_x, t_y and t'(r_x), the default
+    assert mf.nparams == 5 * W - 1
+    assert vaq.mean_field(H, vaq.stripe_terms(W, tprime=None)).nparams == 4 * W - 1
     assert not mf.pairing and not mf.spin_mixing
     h = np.asarray(mf.h())
     assert np.allclose(h, h.T)
@@ -25,7 +30,8 @@ def test_stripe_terms():
     assert np.allclose(field[shift(W)], -field) and np.allclose(
         field[shift(2 * W)], field
     )
-    assert np.allclose((np.diag(h)[:N] + np.diag(h)[N:]) / 2, -0.2)
+    # at fixed particle number, mu(r_x) starts from its initial profile minus its mean
+    assert np.allclose((np.diag(h)[:N] + np.diag(h)[N:]) / 2, -(mu - mu.mean())[x % W])
     assert np.allclose(mf.get("af"), af)
     with pytest.raises(ValueError, match="multiple"):
         vaq.stripe_terms(3)
@@ -40,7 +46,7 @@ def test_stripe_terms_tprime():
         )
         N, L = lat.Nsites, np.asarray(shape)
         mf = vaq.mean_field(Hubbard(8.0), vaq.stripe_terms(W, axis=axis, tprime=tp))
-        assert mf.nparams == 5 * W
+        assert mf.nparams == 5 * W - 1
         assert np.allclose(mf.get("tprime"), tp)
         h = np.asarray(mf.h())
         e, o = np.eye(2, dtype=int)[axis], np.eye(2, dtype=int)[1 - axis]
@@ -57,6 +63,98 @@ def test_stripe_terms_tprime():
     uniform = vaq.mean_field(Hubbard(8.0), [vaq.hopping(-0.2, 2)])
     striped = vaq.mean_field(Hubbard(8.0), vaq.stripe_terms(W, tprime=-0.2))
     assert np.allclose(np.asarray(striped.h()), np.asarray(uniform.h()))
+
+
+def test_stripe_terms_fixed_t():
+    # t_d(r_x) = t_x - t_y and the zero-mean modulation s(r_x) of t_x + t_y: no uniform t
+    rng = np.random.default_rng(0)
+    for W, shape, axis in ((4, [8, 4], 0), (4, [4, 8], 1), (3, [6, 4], 0)):
+        lat = qtx.sites.Grid(
+            shape, particle_type="spinful_fermion", Nparticles=(10, 10)
+        )
+        N, L = lat.Nsites, np.asarray(shape)
+        H = Hubbard(8.0)
+        count = lambda **kw: vaq.mean_field(
+            H, vaq.stripe_terms(W, axis=axis, **kw)
+        ).nparams
+        assert count() == 5 * W - 1 and count(hopping=None) == 3 * W - 1
+        fixed: dict[str, Any] = dict(hopping="fixed_t")
+        assert count(**fixed) == 5 * W - 2 and count(**fixed, tprime=None) == 4 * W - 2
+        mf = vaq.mean_field(H, vaq.stripe_terms(W, axis=axis, **fixed))
+        names = np.array(mf.names)
+
+        def shifts(td, beta):
+            """delta t_x, delta t_y of the bonds of each group r_x."""
+            alpha = mf.alpha.at[names == "t_d"].set(td).at[names == "t_s"].set(beta)
+            h = np.asarray(eqx.tree_at(lambda m: m.alpha, mf, alpha).h())
+            dt = np.full((2, W), np.nan)
+            for i in range(N):
+                r = lat.xyz_from_index[i, 1:]
+                p = r[axis] % W  # a bond takes the parameter of its end i
+                for ax, e in enumerate(np.eye(2, dtype=int)):
+                    j = lat.index_from_xyz[(0, *((r + e) % L))]
+                    v = -h[i, j] - 1.0
+                    assert np.isnan(dt[ax, p]) or np.isclose(dt[ax, p], v)
+                    assert np.isclose(h[j, i], h[i, j])
+                    assert np.isclose(h[i + N, j + N], h[i, j])
+                    dt[ax, p] = v
+            return dt
+
+        td = rng.normal(size=W)
+        dtx, dty = shifts(td, 0.0)
+        assert np.allclose(dtx - dty, td) and np.allclose(dtx + dty, 0)
+        # s(r_x) of every beta_k: orthonormal and of zero mean, i.e. all modulations
+        # of t_x + t_y but the uniform one
+        S = np.array([shifts(0.0, e).sum(0) for e in np.eye(W - 1)])
+        assert np.allclose(S.sum(1), 0) and np.allclose(S @ S.T, np.eye(W - 1))
+        beta = rng.normal(size=W - 1)
+        dtx, dty = shifts(td, beta)
+        assert np.allclose(dtx - dty, td) and np.allclose(dtx + dty, beta @ S)
+        with pytest.raises(ValueError, match="hopping"):
+            vaq.stripe_terms(W, axis=axis, hopping="td")
+    qtx.sites.Chain(8, particle_type="spinful_fermion", Nparticles=(3, 3))
+    with pytest.raises(ValueError, match="2D"):
+        vaq.stripe_terms(4, hopping="fixed_t")
+
+
+def test_stripe_mu_at_fixed_and_free_particle_number():
+    # at fixed particle number, mu(r_x) has only the W - 1 modulations of zero mean;
+    # a grand-canonical lattice keeps its W values, the uniform one included
+    for W, shape in ((4, [8, 4]), (3, [6, 4])):
+        for fixed in (True, False):
+            kw: dict[str, Any] = dict(Nparticles=(10, 10)) if fixed else {}
+            lat = qtx.sites.Grid(shape, particle_type="spinful_fermion", **kw)
+            N, x = lat.Nsites, lat.xyz_from_index[:, 1]
+            H = Hubbard(8.0)
+            terms = vaq.stripe_terms(W, hopping=None, tprime=None)
+            mf = vaq.mean_field(H, terms)
+            names = np.array(mf.names)
+            assert np.sum(names == "mu") == (W - 1 if fixed else W)
+
+            def profile(g):
+                """mu(r_x) of the parameters g of the term mu."""
+                alpha = mf.alpha.at[names == "mu"].set(g)
+                h = np.asarray(eqx.tree_at(lambda m: m.alpha, mf, alpha).h())
+                mu = -(np.diag(h)[:N] - np.diag(H_K)[:N])
+                assert np.allclose(np.diag(h)[N:] - np.diag(H_K)[N:], -mu)
+                col = np.array([mu[x == r].mean() for r in range(W)])
+                assert np.allclose(mu, col[x % W])
+                return col
+
+            H_K = np.asarray(vaq.mean_field(H).h())
+            S = np.array([profile(e) for e in np.eye(np.sum(names == "mu"))])
+            if fixed:
+                assert np.allclose(S.sum(1), 0) and np.allclose(S @ S.T, np.eye(W - 1))
+            else:
+                assert np.allclose(S, np.eye(W))
+    # uniform states: no chemical potential at fixed particle number
+    qtx.sites.Grid([4, 4], particle_type="spinful_fermion", Nparticles=(7, 7))
+    H = Hubbard(8.0)
+    assert vaq.mean_field(H, vaq.uniform_terms(mu=1.0, tprime=0.0)).names == ("tprime",)
+    qtx.sites.Grid([4, 4], particle_type="spinful_fermion")
+    H = Hubbard(8.0)
+    names = vaq.mean_field(H, vaq.uniform_terms(mu=1.0, tprime=0.0)).names
+    assert names == ("mu", "tprime")
 
 
 def test_uniform_dwave_terms():
