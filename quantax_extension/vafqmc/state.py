@@ -650,8 +650,16 @@ class AFState:
         params, static = self.partition(model)
         none = jax.tree.map(lambda _: False, params)
         # the parameters this function knows the place of
-        known = lambda m: (m.reference.alpha, m.projector.alpha, m.trotter)
-        others = eqx.filter(params, eqx.tree_at(known, none, (True,) * 3), inverse=True)
+        places = [
+            lambda m: m.reference.alpha,
+            lambda m: m.projector.alpha,
+            lambda m: m.trotter,
+        ]
+        if model.projector_slices is not None:
+            places.append(lambda m: m.projector_slices.alpha)
+        known = lambda m: tuple(where(m) for where in places)
+        mark = eqx.tree_at(known, none, (True,) * len(places))
+        others = eqx.filter(params, mark, inverse=True)
         if jax.tree.leaves(others):
             raise NotImplementedError(
                 "The model has parameters besides those of the reference, of the "
@@ -659,15 +667,16 @@ class AFState:
             )
         spec = eqx.tree_at(lambda m: m.reference.alpha, none, True)
         ref_params, params = eqx.partition(params, spec)
-        if model.per_slice:
-            # The parameters alpha_i of the one-body factors are split from the
-            # others. Every leaf of `Shared` depends on one alpha_i at most (see
+        if model.projector_slices is not None:
+            # The per-slice parameters alpha_i of the one-body factors are split
+            # from the others, the shared ones of the projector included. Every
+            # leaf of `Shared` depends on one alpha_i at most (see
             # `VAFQMC.prepare`), so shifting all of them by the same c gives the
             # derivatives with respect to every alpha_i in one Jacobian (a
             # colouring of the block-diagonal Jacobian).
-            spec = eqx.tree_at(lambda m: m.projector.alpha, none, True)
+            spec = eqx.tree_at(lambda m: m.projector_slices.alpha, none, True)
             sliced, params = eqx.partition(params, spec)
-            c0 = jnp.zeros(model.projector.nparams, self._dtype)
+            c0 = jnp.zeros(model.projector_slices.nparams, self._dtype)
         else:
             sliced, c0 = None, jnp.zeros(0, self._dtype)
         flat_ref, unravel_ref = jfu.ravel_pytree(ref_params)
@@ -722,7 +731,8 @@ class AFState:
             def one(dr, do, ds):
                 trees = [unravel_ref(dr), unravel(do)]
                 if ds is not None:
-                    trees.append(eqx.tree_at(lambda m: m.projector.alpha, sliced, ds))
+                    where = lambda m: m.projector_slices.alpha
+                    trees.append(eqx.tree_at(where, sliced, ds))
                 # in the order of `get_params_flatten`
                 return jfu.ravel_pytree(eqx.combine(*trees))[0]
 

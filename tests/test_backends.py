@@ -12,7 +12,7 @@ CASES = ["det", "det_doped", "det_mixing", "bcs", "hfb"]
 NEGATIVE = {"det_doped", "bcs", "hfb"}
 
 
-@pytest.mark.parametrize("per_slice", [False, True])
+@pytest.mark.parametrize("per_slice", [False, True, "mixed"])
 @pytest.mark.parametrize("case", CASES)
 def test_weight_and_energy_match_fock_space(case, per_slice):
     model = build(case, per_slice=per_slice)
@@ -28,7 +28,7 @@ def test_weight_and_energy_match_fock_space(case, per_slice):
     if model.backend.name == "det":
         assert abs(np.mean(offset)) < 1e-10
     assert np.array_equal(sign, np.sign(W))
-    if not per_slice:
+    if per_slice is False:
         assert (np.mean(W < 0) > 0.01) == (case in NEGATIVE)
 
     # local energies, compared through W e which stays regular where W -> 0
@@ -43,27 +43,58 @@ def test_weight_and_energy_match_fock_space(case, per_slice):
 
 
 def test_per_slice_parameters():
-    """The parameters of every one-body factor start from those of the shared
-    projector, and a projector with parameters per factor is taken as it is."""
+    """The per-slice terms start from the initial values of the projector in every
+    one-body factor, the other terms are shared; `projector_alpha` and
+    `with_projector_alpha` give all projector parameters per factor."""
     import jax
     from _cases import _build
 
-    shared, model = _build("det_mixing", None, False), _build("det_mixing", None, True)
-    nparams = shared.projector.nparams
-    assert model.projector.alpha.shape == (model.nslices + 1, nparams)
-    assert model.projector.get("mu").shape == (model.nslices + 1, model.nsites)
-    for a, b in zip(
-        jax.tree.leaves(shared.prepare()), jax.tree.leaves(model.prepare())
-    ):
-        assert np.array_equal(a, b)
+    shared = _build("det_mixing", None, False)
+    names = shared.projector_names
+    assert shared.projector_slices is None and shared.per_slice_params == ()
+    assert names == shared.projector.names
+    nf = shared.nslices + 1
+    for per_slice, sliced in ((True, ("m_x", "mu")), ("mixed", ("mu",))):
+        model = _build("det_mixing", None, per_slice)
+        assert model.per_slice_params == sliced
+        assert model.projector_names == names
+        nsl = sum(n in sliced for n in names)
+        assert model.projector_slices is not None
+        assert model.projector_slices.alpha.shape == (nf, nsl)
+        assert model.projector.alpha.shape == (len(names) - nsl,)
+        assert model.projector_slices.get("mu").shape == (nf, model.nsites)
+        assert np.array_equal(
+            model.projector_alpha(), np.tile(shared.projector.alpha, (nf, 1))
+        )
+        for a, b in zip(
+            jax.tree.leaves(shared.prepare()), jax.tree.leaves(model.prepare())
+        ):
+            assert np.allclose(a, b, atol=1e-14)
+        # all projector parameters per factor, round trip
+        alpha = np.tile(np.asarray(shared.projector.alpha), (nf, 1))
+        rows = np.random.default_rng(1).standard_normal((nf, len(names)))
+        is_sliced = np.array([n in sliced for n in names])
+        alpha[:, is_sliced] += rows[:, is_sliced]
+        new = model.with_projector_alpha(alpha)
+        assert np.array_equal(new.projector_alpha(), alpha)
+        assert np.array_equal(
+            model.with_projector_alpha(alpha[0]).projector_alpha(),
+            np.tile(alpha[0], (nf, 1)),
+        )
+        if not is_sliced.all():
+            alpha[0, ~is_sliced] += 0.1
+            with pytest.raises(ValueError, match="shared terms differ"):
+                model.with_projector_alpha(alpha)
 
     H, tau = qtx.operator.Hubbard(5.0), 1.0
-    same = vaq.VAFQMC(H, tau, model.reference, model.projector, per_slice=True)
-    assert np.array_equal(same.projector.alpha, model.projector.alpha)
-    with pytest.raises(ValueError, match="should have shape"):
-        vaq.VAFQMC(H, tau, model.reference, model.projector)
-    with pytest.raises(ValueError, match="should have shape"):
-        vaq.VAFQMC(H, tau, model.reference, model.projector, nslices=3, per_slice=True)
+    with pytest.raises(ValueError, match="per_slice_params"):
+        vaq.VAFQMC(H, tau, shared.reference, shared.projector, per_slice_params="nu")
+    model = _build("det_mixing", None, True)
+    with pytest.raises(ValueError, match="1D array"):
+        vaq.VAFQMC(H, tau, model.reference, model.projector_slices)
+    # a single name is taken as one term
+    one = vaq.VAFQMC(H, tau, shared.reference, shared.projector, per_slice_params="mu")
+    assert one.per_slice_params == ("mu",)
 
 
 def test_auxiliary_fields_reproduce_interaction():

@@ -92,11 +92,11 @@ class FockRef:
         h, t = (np.asarray(v) for v in model.steps())
         n = h.size
         # with the chemical potential of the model, if it has one
-        hs, ds = model.mf_matrices(model.projector)
+        hs, ds = model.projector_matrices()
         hs = np.asarray(hs).reshape(-1, self.M, self.M)
         ds = [None] * len(hs) if ds is None else np.asarray(ds).reshape(hs.shape)
         Hmf = [self.quad(hk, dk) for hk, dk in zip(hs, ds)]
-        if not model.per_slice:
+        if model.projector_slices is None:
             Hmf = Hmf * (n + 1)
         # A[i] = exp(-t_{i+1} H_MF(alpha_{i+1}))
         A = [sla.expm(-ti * Hk) for ti, Hk in zip(t, Hmf)]

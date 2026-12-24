@@ -8,8 +8,8 @@ reductions.
 Modes (see SKILL.md):
   initial sign   --measure-only --nmeas 20                    (untrained state at this n, h)
   shared         --niter 500 --cap 0.3                        (shared projector from the mean-field start)
-  per slice      --per-slice --load-shared <shared>/params_avg.eqx --cap 0.5 --niter 500
-  stretched h    --measure-only --load <run>/params_avg.eqx --h <h*> [--per-slice]
+  per slice      --per-slice-params <names> --load-shared <shared>/params_avg.eqx --cap 0.5 --niter 500
+  stretched h    --measure-only --load <run>/params_avg.eqx --h <h*> [--per-slice-params <names>]
 
 Outputs in --out: train_log.txt (one row per SR step, read by check_training.py), checkpoint.eqx + hist.npz (a rerun
 resumes the training, also with another --nsamples), params_avg.eqx, measure.json.
@@ -49,7 +49,9 @@ g.add_argument("--mu-ref", type=float, default=-0.35, help="total chemical poten
 g = p.add_argument_group("slices")
 g.add_argument("--n", type=int, default=5, help="slices per side")
 g.add_argument("--h", type=float, default=0.1, help="slice length; tau = 2 n h")
-g.add_argument("--per-slice", action="store_true")
+g.add_argument("--per-slice-params", default="",
+               help="comma-separated projector terms with parameters per one-body factor, e.g. af,t_0,t_1,tprime; "
+                    "the other terms are shared (empty: all shared)")
 g.add_argument("--load-shared", default="", help="params of a shared run: warm start of a per-slice run")
 g.add_argument("--load", default="", help="params of a run with the same layout (any h)")
 g = p.add_argument_group("training")
@@ -121,7 +123,10 @@ NPER = a.nsamples // NTW
 assert NPER * NTW == a.nsamples and NPER >= 2, "nsamples must be a multiple of the number of twists (>= 2 each)"
 
 
-def build_model(per_slice, h=a.h):
+PER_SLICE = tuple(v for v in a.per_slice_params.split(",") if v)
+
+
+def build_model(per_slice_params, h=a.h):
     """The ansatz. Adapt the reference and projector terms to the target state."""
     if BCS:  # uniform d-wave BCS, grand canonical: mu is an input of the model, not a parameter
         ref = vaq.uniform_terms(mu=a.mu_ref - a.mu, tprime=a.tp0, dwave=a.dw0)
@@ -134,7 +139,7 @@ def build_model(per_slice, h=a.h):
     if TWIST is not None:
         kw["twist"] = TWIST
     return vaq.VAFQMC(H, 2 * a.n * h, reference=ref, projector=proj, nslices=a.n, trotter="fixed",
-                      per_slice=per_slice, **kw)
+                      per_slice_params=per_slice_params, **kw)
 
 
 def opsum(ops):
@@ -191,14 +196,14 @@ def order_parameters(P):
 
 # ---------------------------------------------------------------- state
 maxpar = tuple(int(v) for v in a.max_parallel.split(","))
-model = build_model(a.per_slice)
+model = build_model(PER_SLICE)
 resume = not a.measure_only and os.path.exists(path("checkpoint.eqx"))
 if a.load_shared and not resume:
-    # per-slice ansatz from a shared run: the projector parameters tiled over the n + 1 one-body factors
-    assert a.per_slice and not a.load, "--load-shared needs --per-slice and no --load"
-    sh = vaq.AFState(build_model(False), param_file=a.load_shared).model
-    model = eqx.tree_at(lambda m: (m.reference.alpha, m.projector.alpha, m.trotter), model,
-                        (sh.reference.alpha, jnp.tile(sh.projector.alpha, (a.n + 1, 1)), sh.trotter))
+    # per-slice ansatz from a shared run: the per-slice terms start from the shared values in every factor
+    assert PER_SLICE and not a.load, "--load-shared needs --per-slice-params and no --load"
+    sh = vaq.AFState(build_model(()), param_file=a.load_shared).model
+    model = model.with_projector_alpha(sh.projector.alpha)
+    model = eqx.tree_at(lambda m: (m.reference.alpha, m.trotter), model, (sh.reference.alpha, sh.trotter))
     if BCS:
         model = eqx.tree_at(lambda m: m.mu, model, sh.mu)
     log("per-slice parameters from", a.load_shared)
@@ -346,7 +351,7 @@ t1 = time.time()
 den, num, nnum, e2num, onum = sums(a.nmeas)
 est, err = jackknife(estimate, den, num, nnum, e2num, onum)
 E = est["E"]
-res = dict(tau=2 * a.n * a.h, n=a.n, h=a.h, per_slice=a.per_slice, ntwist=NTW, nsamples=a.nsamples, nsweeps=a.nmeas,
+res = dict(tau=2 * a.n * a.h, n=a.n, h=a.h, per_slice_params=list(PER_SLICE), ntwist=NTW, nsamples=a.nsamples, nsweeps=a.nmeas,
            seconds=time.time() - t1, acceptance=sampler.acceptance,
            sign=float(den.sum() / (a.nsamples * a.nmeas)),
            sign_min_twist=float((den.reshape(NTW, NPER).sum(1) / (NPER * a.nmeas)).min()))

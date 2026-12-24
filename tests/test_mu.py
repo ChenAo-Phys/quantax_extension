@@ -24,7 +24,7 @@ def _fields(state, nsamples=64, seed=0):
     return jnp.asarray(x, jnp.int8)
 
 
-@pytest.mark.parametrize("per_slice", [False, True])
+@pytest.mark.parametrize("per_slice", [False, True, "mixed"])
 @pytest.mark.parametrize("case", CASES)
 def test_mu_enters_the_three_one_body_matrices(case, per_slice):
     """The same mu is subtracted from the diagonal of the one-body matrix of the
@@ -36,13 +36,29 @@ def test_mu_enters_the_three_one_body_matrices(case, per_slice):
     assert np.array_equal(model.hamiltonian_matrix(), model.hubbard.K - shift)
     for mf in (model.reference, model.projector):
         h, delta = model.mf_matrices(mf)
-        assert h.shape == mf.h().shape  # with the axis of the factors of per_slice
+        assert h.shape == mf.h().shape
         assert np.array_equal(h, np.asarray(mf.h()) - shift)
         delta0 = mf.delta()
         if delta0 is None:
             assert delta is None and not mf.pairing
         else:
             assert delta is not None and np.array_equal(delta, delta0)
+    # the projector: its shared and per-slice parts, mu subtracted once
+    h, delta = model.projector_matrices()
+    h0, delta0 = np.asarray(model.projector.h()), model.projector.delta()
+    part = model.projector_slices
+    if part is not None:
+        h0 = h0 + np.asarray(part.h())
+        part_delta = part.delta()
+        if part_delta is not None:
+            delta0 = part_delta if delta0 is None else delta0 + part_delta
+    assert h.shape == h0.shape  # with the axis of the factors of per-slice terms
+    assert np.allclose(h, h0 - shift, atol=1e-14)
+    if delta0 is None:
+        assert delta is None
+    else:
+        assert delta is not None
+        assert np.allclose(delta, np.broadcast_to(delta0, delta.shape), atol=1e-14)
 
 
 def _condition(state, x):

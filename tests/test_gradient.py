@@ -7,12 +7,13 @@ from _cases import build, exact, exact_energy
 
 
 @pytest.mark.parametrize("mu_input", [False, True])
-@pytest.mark.parametrize("per_slice", [False, True])
+@pytest.mark.parametrize("per_slice", [False, True, "mixed"])
 @pytest.mark.parametrize("case", ["det", "det_mixing", "bcs", "hfb"])
 def test_energy_gradient_matches_finite_differences(case, per_slice, mu_input):
     """Eq. (16) of the VAFQMC paper, evaluated with exact weights over all field
     configurations, is the derivative of the exact energy of the ansatz. With
-    ``per_slice``, this checks the coloured Jacobian of `AFState.jacobian`, and
+    per-slice terms, this checks the coloured Jacobian of `AFState.jacobian`
+    (with shared projector terms next to them for ``"mixed"``), and
     with ``mu_input`` the energy of H - mu N with the chemical potential as an
     input of the model."""
     tau = 0.8 if case in ("bcs", "hfb") else None
@@ -43,11 +44,12 @@ def test_energy_gradient_matches_finite_differences(case, per_slice, mu_input):
     assert np.abs(fd).max() > 1e-3  # the test is not vacuous
 
 
-@pytest.mark.parametrize("which", ["reference", "projector", "slices"])
+@pytest.mark.parametrize("which", ["reference", "projector", "slices", "mixed"])
 def test_gradient_with_parameters_in_one_part(which):
     """`AFState.jacobian` differentiates the reference state and the propagators
     on their own: models whose parameters are all in the reference, all in the
-    projector, or all in the one-body factors of ``per_slice``."""
+    projector, all in the per-slice terms of the one-body factors, or in shared and
+    per-slice terms of the projector only."""
     import quantax as qtx
     from quantax.operator import Hubbard
 
@@ -59,21 +61,24 @@ def test_gradient_with_parameters_in_one_part(which):
     else:
         ref = None  # the hopping alone has a closed shell
         proj = [vaq.hopping(0.2, 2), vaq.spin_field(0.1, "site")]
-    per_slice = which == "slices"
+    sliced = {"slices": ("t2", "m_z"), "mixed": ("t2",)}.get(which, ())
     H = Hubbard(6.0, [1.0, 0.6], [1, 2])
-    model = vaq.VAFQMC(H, 1.2, ref, proj, nslices=1, per_slice=per_slice)
-    if per_slice:
-        alpha = np.asarray(model.projector.alpha)
+    model = vaq.VAFQMC(H, 1.2, ref, proj, nslices=1, per_slice_params=sliced)
+    if model.projector_slices is not None:
+        alpha = np.asarray(model.projector_slices.alpha)
         alpha = alpha + 0.2 * np.random.default_rng(0).standard_normal(alpha.shape)
-        model = eqx.tree_at(lambda m: m.projector.alpha, model, jnp.asarray(alpha))
+        where = lambda m: m.projector_slices.alpha
+        model = eqx.tree_at(where, model, jnp.asarray(alpha))
     state = vaq.AFState(model)
     theta = np.asarray(state.get_params_flatten())
     nref, nproj = model.reference.alpha.size, model.projector.alpha.size
-    assert model.trotter.size == 0 and theta.size == nref + nproj
-    assert (nref, nproj) == {
-        "reference": (5, 0),
-        "projector": (0, 5),
-        "slices": (0, 10),
+    nsl = 0 if model.projector_slices is None else model.projector_slices.alpha.size
+    assert model.trotter.size == 0 and theta.size == nref + nproj + nsl
+    assert (nref, nproj, nsl) == {
+        "reference": (5, 0, 0),
+        "projector": (0, 5, 0),
+        "slices": (0, 0, 10),
+        "mixed": (0, 4, 2),
     }[which]
     _, x, W, e = exact(state.model)
 
@@ -97,7 +102,7 @@ def test_gradient_with_parameters_in_one_part(which):
     assert np.abs(fd).max() > 1e-3
 
 
-@pytest.mark.parametrize("per_slice", [False, True])
+@pytest.mark.parametrize("per_slice", [False, True, "mixed"])
 @pytest.mark.parametrize("case", ["det", "det_mixing", "bcs", "hfb"])
 def test_the_two_parts_of_the_jacobian(case, per_slice):
     """What the split of `AFState.jacobian` relies on: the propagators and the

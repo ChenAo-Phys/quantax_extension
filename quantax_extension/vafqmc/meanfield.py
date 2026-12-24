@@ -489,9 +489,9 @@ class MFHamiltonian(eqx.Module):
     `mean_field`.
 
     The parameters may carry leading batch dimensions, ``alpha`` of shape
-    ``(..., nparams)``, for a batch of Hamiltonians of the same form, e.g. one per
-    one-body factor of a `~quantax_extension.vafqmc.VAFQMC` with ``per_slice=True``.
-    The matrices then have the same leading dimensions.
+    ``(..., nparams)``, for a batch of Hamiltonians of the same form, e.g. the
+    per-slice terms of the one-body factors of a `~quantax_extension.vafqmc.VAFQMC`
+    (``per_slice_params``). The matrices then have the same leading dimensions.
     """
 
     #: The variational parameters, shape ``(..., nparams)``.
@@ -600,14 +600,20 @@ def mean_field(
     h_coef, d_coef = cat(h_coef, 0), cat(d_coef, 0)
     alpha = cat(init, 0)
 
-    N = M // 2
+    return _assemble(
+        jnp.asarray(alpha, dtype=dtype), tuple(names), h0, h_idx, h_coef, d_idx, d_coef
+    )
+
+
+def _assemble(alpha, names, h0, h_idx, h_coef, d_idx, d_coef) -> MFHamiltonian:
+    N = h0.shape[0] // 2
     up = lambda a: a < N
     mixing = bool(np.any(h0[:N, N:] != 0))
     mixing |= bool(np.any(up(h_idx[:, 1]) != up(h_idx[:, 2])))
     mixing |= bool(np.any(up(d_idx[:, 1]) == up(d_idx[:, 2])))
     return MFHamiltonian(
-        jnp.asarray(alpha, dtype=dtype),
-        tuple(names),
+        alpha,
+        names,
         d_idx.shape[0] > 0,
         mixing,
         Frozen(h0),
@@ -616,3 +622,39 @@ def mean_field(
         Frozen(d_idx),
         Frozen(d_coef),
     )
+
+
+def split_by_names(
+    mf: MFHamiltonian, names: Sequence[str]
+) -> tuple[MFHamiltonian, MFHamiltonian]:
+    r"""
+    Split :math:`H_\mathrm{MF}(\alpha) = h_0 + \sum_p \alpha_p T_p` into the sum of
+    two mean-field Hamiltonians: the first with :math:`h_0` and the terms whose
+    names are not in ``names``, the second with the terms in ``names`` on a zero
+    base. The parameters keep their order within each part.
+    """
+    if mf.alpha.ndim != 1:
+        raise ValueError("Only a mean-field Hamiltonian with 1D parameters is split.")
+    mask = np.array([n in names for n in mf.names], dtype=bool)
+    return _subset(mf, ~mask, True), _subset(mf, mask, False)
+
+
+def _subset(mf: MFHamiltonian, keep: np.ndarray, base: bool) -> MFHamiltonian:
+    """The parameters ``keep`` of ``mf`` with their terms, and its base ``h0`` if
+    ``base``, else a zero base."""
+    new_index = np.full(keep.size, -1, dtype=np.int64)
+    new_index[keep] = np.arange(int(keep.sum()))
+
+    def rows(idx, coef):
+        idx, coef = idx.value, coef.value
+        sel = keep[idx[:, 0]]
+        out = idx[sel].copy()
+        out[:, 0] = new_index[out[:, 0]]
+        return out, coef[sel].copy()
+
+    h_idx, h_coef = rows(mf._h_idx, mf._h_coef)
+    d_idx, d_coef = rows(mf._d_idx, mf._d_coef)
+    h0 = np.array(mf._h0.value) if base else np.zeros(mf._h0.shape)
+    names = tuple(n for n, k in zip(mf.names, keep) if k)
+    alpha = mf.alpha[np.flatnonzero(keep)]
+    return _assemble(alpha, names, h0, h_idx, h_coef, d_idx, d_coef)

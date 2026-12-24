@@ -161,9 +161,13 @@ Act on it:
 
 # 4. Train with per-slice projectors
 
-Run `tau_point.py --per-slice --load-shared <shared>/params_avg.eqx --cap 0.5`, with the loop of step 3, once `check_training.py` reports the shared run CONVERGED.
+Run `tau_point.py --per-slice-params <names> --load-shared <shared>/params_avg.eqx --cap 0.5`, with the loop of step 3, once `check_training.py` reports the shared run CONVERGED.
 
-- **Always warm-start from the converged shared parameters.**
+- **Per-slice terms.** `VAFQMC(..., per_slice_params=(...))` gives the named projector terms (the names of `projector_names`, e.g. `af`, `t_0`, `t_1`, `tprime`, `mu`, `t`, `dwave`) their own parameters in every one-body factor; the other terms stay shared. `--per-slice-params` takes them comma-separated. The choice is the user's: ask which terms, and record it with the run.
+  - Per-slice $\mu$: with pairing in the projector, the differences of $\mu$ between factors are near-null directions of the Fisher matrix, and SR can blow up at small $\tau$.
+  - Per-slice pairing: its difference between neighbouring factors enters only through commutators, $O(h^2)$. It can grow with alternating signs and trade sign for energy.
+  - `projector_alpha()` gives all projector parameters per factor, the shared ones repeated; watch the per-slice ones during training.
+- **Always warm-start from the converged shared parameters.** `--load-shared` starts every per-slice term from its shared value (`with_projector_alpha`).
 - **Steps.** Plan 500 steps. Continue while `check_training.py` says DESCENDING.
 - **The sign can keep falling.** Re-budget $N_s$ as in step 3.
 - **Stop when the energy is flat but the sign keeps falling.** Then SR trades sign for nothing.
@@ -173,7 +177,7 @@ Run `tau_point.py --per-slice --load-shared <shared>/params_avg.eqx --cap 0.5`, 
 `AFState.save` stores only the array leaves, and $\tau$ is static, so a file loads into a model with the same $n$ and layout at any $h$:
 
 ```bash
-tau_point.py --measure-only --load <run>/params_avg.eqx --h <h> [--per-slice]
+tau_point.py --measure-only --load <run>/params_avg.eqx --h <h> [--per-slice-params <names>]
 ```
 
 A longer $h$ stretches every factor with the same generators, and $\cosh\lambda = e^{hU/2}$ is recomputed, so the energy stays variational. This gains projection at no training cost.

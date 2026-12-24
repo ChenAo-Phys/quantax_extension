@@ -18,7 +18,7 @@ from .hamiltonian import (
     twist_phases,
 )
 from .linalg import expm_hermitian
-from .meanfield import MFHamiltonian, MFTerm, mean_field
+from .meanfield import MFHamiltonian, MFTerm, mean_field, split_by_names
 from .utils import Frozen, Static, require_x64
 
 #: Twist angles: one angle for all axes, one angle per axis, or one row of angles
@@ -79,8 +79,11 @@ class VAFQMC(eqx.Module):
     the fields of the ket ``x[0]`` and of the bra ``x[1]``, with the layers in the
     order they act on the reference state.
 
-    With ``per_slice=True``, every one-body factor has its own parameters,
-    :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}` for :math:`i = 1, ..., n + 1`.
+    The terms named in ``per_slice_params`` have their own parameters in every
+    one-body factor, :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}` for
+    :math:`i = 1, ..., n + 1`, and the other terms share theirs. The projector is
+    then stored in two parts, `projector` and `projector_slices`, whose sum is
+    :math:`H_\mathrm{MF}(\alpha_i)`.
 
     With a chemical potential ``mu``, the Hamiltonian is :math:`H - \mu N` and
     :math:`H_\mathrm{MF}` is replaced by :math:`H_\mathrm{MF} - \mu N` in the
@@ -102,10 +105,13 @@ class VAFQMC(eqx.Module):
 
     #: Mean-field Hamiltonian whose ground state is the reference state.
     reference: MFHamiltonian
-    #: Mean-field Hamiltonian of the projector. With ``per_slice``, its parameters
-    #: have shape ``(nslices + 1, nparams)``, row ``i - 1`` holding
-    #: :math:`\alpha_i` of the factor :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}`.
+    #: Mean-field Hamiltonian of the projector: its fixed part and the terms
+    #: shared by all one-body factors.
     projector: MFHamiltonian
+    #: The terms of ``per_slice_params`` on a zero base, with parameters of shape
+    #: ``(nslices + 1, nparams)``: row ``i - 1`` holds those of the factor
+    #: :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}`. ``None`` without such terms.
+    projector_slices: MFHamiltonian | None
     #: Parameters of the Trotter steps.
     trotter: jax.Array
     #: Reference configuration of the sign of the HFB backend, see
@@ -122,7 +128,9 @@ class VAFQMC(eqx.Module):
     tau: float = eqx.field(static=True)
     nslices: int = eqx.field(static=True)
     trotter_mode: str = eqx.field(static=True)
-    per_slice: bool = eqx.field(static=True)
+    #: The names of the projector terms with parameters per one-body factor, in
+    #: the order of the terms of the projector.
+    per_slice_params: tuple[str, ...] = eqx.field(static=True)
     backend: Backend = eqx.field(static=True)
     _terms: HubbardTerms = eqx.field(static=True)
     _energy: Static = eqx.field(static=True)
@@ -131,6 +139,10 @@ class VAFQMC(eqx.Module):
     #: which the phase of a matrix element of the model is not defined, and the
     #: open axes.
     _geometry: Static | None = eqx.field(static=True)
+    #: ``(names, shared, sliced)``: the names of all projector parameters in the
+    #: order of the given terms, and the positions in this order of the parameters
+    #: of `projector` and of `projector_slices`.
+    _projector_layout: Static = eqx.field(static=True)
 
     def __init__(
         self,
@@ -142,7 +154,7 @@ class VAFQMC(eqx.Module):
         backend: str | None = None,
         nslices: int | None = None,
         trotter: str = "geometric",
-        per_slice: bool = False,
+        per_slice_params: Sequence[str] = (),
         mu: ArrayLike | None = None,
         twist: TwistLike | None = None,
         dtype: DTypeLike = jnp.float64,
@@ -174,13 +186,13 @@ class VAFQMC(eqx.Module):
             :math:`h_i \propto \gamma^{i-1}` with one parameter, ``"free"`` for
             independent steps, or ``"fixed"`` for equal steps without parameters.
             The one-body steps are :math:`t_i = (h_i + h_{i-1}) / 2`.
-        :param per_slice:
-            Whether every one-body factor
-            :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}`, :math:`i = 1, ..., n + 1`,
-            has its own parameters :math:`\alpha_i` instead of sharing one
-            :math:`\alpha`. They all start from the initial values of
-            ``projector``, unless it is a `MFHamiltonian` whose parameters already
-            have shape ``(n + 1, nparams)``.
+        :param per_slice_params:
+            The names of the projector terms (as in ``projector.names``) whose
+            parameters differ between the one-body factors
+            :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}`, :math:`i = 1, ..., n + 1`.
+            The other terms share one value in all factors. By default all terms
+            are shared. The parameters of every factor start from the initial
+            values of ``projector``; `with_projector_alpha` sets them otherwise.
         :param mu:
             The chemical potential :math:`\mu` of the grand-canonical ensemble,
             for the backends that don't conserve the particle number.
@@ -221,8 +233,14 @@ class VAFQMC(eqx.Module):
             return mean_field(terms.K, () if mf is None else mf, dtype)
 
         self.reference = to_mf(reference)
-        self.projector = to_mf(projector)
-        self.backend = make_backend(backend, self.reference, self.projector)
+        projector = to_mf(projector)
+        if projector.alpha.ndim != 1:
+            raise ValueError(
+                "The parameters of `projector` should be a 1D array, the initial "
+                "values of all one-body factors. Set different values per factor "
+                "with `with_projector_alpha`."
+            )
+        self.backend = make_backend(backend, self.reference, projector)
 
         tau = float(tau)
         if not tau > 0:
@@ -241,25 +259,19 @@ class VAFQMC(eqx.Module):
         self.twist = None
         if twist is not None:
             cells, ambiguous = site_cells()
-            used = _phase_pairs(terms.K, self.reference, self.projector)
+            used = _phase_pairs(terms.K, self.reference, projector)
             unsafe = np.any(ambiguous & used[..., None], axis=(0, 1))
             lattice = check_lattice()
             extent = np.asarray(lattice.shape[1:])
             is_open = np.asarray(lattice.boundary) == 0
             self._geometry = Static((cells, extent, unsafe, is_open))
             self.twist = self.check_twist(twist)
-        self.per_slice = bool(per_slice)
-        nfactors = self.nslices + 1
-        alpha = self.projector.alpha
-        if self.per_slice and alpha.ndim == 1:
-            alpha = jnp.tile(alpha, (nfactors, 1))
-            self.projector = eqx.tree_at(lambda mf: mf.alpha, self.projector, alpha)
-        expected = (nfactors, alpha.shape[-1]) if self.per_slice else alpha.shape[-1:]
-        if alpha.shape != expected:
-            raise ValueError(
-                f"The parameters of `projector` should have shape {expected} with "
-                f"per_slice={self.per_slice}, got {alpha.shape}."
-            )
+        (
+            self.projector,
+            self.projector_slices,
+            self.per_slice_params,
+            self._projector_layout,
+        ) = _split_projector(projector, per_slice_params, self.nslices + 1)
 
         if trotter not in ("geometric", "free", "fixed"):
             raise ValueError("`trotter` should be 'geometric', 'free' or 'fixed'.")
@@ -319,6 +331,64 @@ class VAFQMC(eqx.Module):
     @property
     def dtype(self):
         return self.reference.alpha.dtype
+
+    @property
+    def projector_names(self) -> tuple[str, ...]:
+        """The names of all parameters of the projector, those of `projector` and of
+        `projector_slices` together, in the order of the terms it was built
+        with: the order of `projector_alpha`."""
+        return self._projector_layout.value[0]
+
+    def projector_alpha(self) -> jax.Array:
+        r"""The parameters :math:`\alpha_i` of every one-body factor, shape
+        ``(nslices + 1, nparams)`` in the order of `projector_names`, row
+        ``i - 1`` for the factor :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}`. The
+        shared parameters are repeated in every row."""
+        names, shared, sliced = self._projector_layout.value
+        nf = self.nslices + 1
+        alpha = jnp.zeros((nf, len(names)), self.projector.alpha.dtype)
+        alpha = alpha.at[:, shared].set(
+            jnp.broadcast_to(self.projector.alpha, (nf, shared.size))
+        )
+        if self.projector_slices is not None:
+            alpha = alpha.at[:, sliced].set(self.projector_slices.alpha)
+        return alpha
+
+    def with_projector_alpha(self, alpha: ArrayLike) -> VAFQMC:
+        """
+        This model with other parameters of the projector, in the order of
+        `projector_names`: of shape ``(nparams,)`` for the same values in every
+        one-body factor, e.g. those of a model without per-slice terms, or of shape
+        ``(nslices + 1, nparams)`` as from `projector_alpha`. The shared parameters
+        must have the same value in every row. Not for traced arrays.
+        """
+        names, shared, sliced = self._projector_layout.value
+        nf = self.nslices + 1
+        alpha = np.asarray(alpha)
+        if alpha.ndim == 1:
+            alpha = np.broadcast_to(alpha, (nf, alpha.size))
+        if alpha.shape != (nf, len(names)):
+            raise ValueError(
+                f"The projector parameters should have shape ({len(names)},) or "
+                f"({nf}, {len(names)}), got {alpha.shape}."
+            )
+        common = alpha[:, shared]
+        if not np.array_equal(common, np.broadcast_to(common[:1], common.shape)):
+            raise ValueError(
+                "The parameters of the shared terms differ between the one-body "
+                "factors."
+            )
+        dtype = self.projector.alpha.dtype
+        new = eqx.tree_at(
+            lambda m: m.projector.alpha, self, jnp.asarray(common[0], dtype)
+        )
+        if self.projector_slices is not None:
+            new = eqx.tree_at(
+                lambda m: m.projector_slices.alpha,
+                new,
+                jnp.asarray(alpha[:, sliced], dtype),
+            )
+        return new
 
     @property
     def ntwist(self) -> int | None:
@@ -397,12 +467,29 @@ class VAFQMC(eqx.Module):
 
     def _matrices(self, mf: MFHamiltonian, twist: jax.Array | None):
         """`mf_matrices` for one twist."""
-        h, delta = self._shift(mf.h()), mf.delta()
+        return self._twisted(mf.h(), mf.delta(), twist)
+
+    def _twisted(self, h: jax.Array, delta: jax.Array | None, twist):
+        """One-body matrices with `mu` subtracted and the phases of one twist."""
+        h = self._shift(h)
         phases = self._phases(twist)
         if phases is not None:
             h = h * phases[0]
             delta = None if delta is None else delta * phases[1]
         return h, delta
+
+    def _projector_matrices(self, twist: jax.Array | None):
+        """`projector_matrices` for one twist."""
+        h, delta = self.projector.h(), self.projector.delta()
+        part = self.projector_slices
+        if part is not None:
+            h = h + part.h()
+            dpart = part.delta()
+            if dpart is not None:
+                delta = dpart if delta is None else delta + dpart
+            elif delta is not None:
+                delta = jnp.broadcast_to(delta, h.shape)
+        return self._twisted(h, delta, twist)
 
     def _over_twists(self, fn):
         """``fn(twist)`` for the twist of the model, mapped over a batch of them."""
@@ -428,12 +515,24 @@ class VAFQMC(eqx.Module):
     def mf_matrices(self, mf: MFHamiltonian) -> tuple[jax.Array, jax.Array | None]:
         r"""
         The matrices :math:`h` and :math:`\Delta` of a mean-field Hamiltonian as
-        they enter the ansatz, for ``mf`` given by `reference` or `projector`: with
-        the chemical potential `mu` subtracted from the diagonal of :math:`h` and
-        the phases of `twist`, which are the same as for the Hamiltonian
-        (`hamiltonian_matrix`). A batch of twists adds a leading axis.
+        they enter the ansatz, for ``mf`` given by `reference`: with the chemical
+        potential `mu` subtracted from the diagonal of :math:`h` and the phases of
+        `twist`, which are the same as for the Hamiltonian (`hamiltonian_matrix`).
+        A batch of twists adds a leading axis. Those of the projector come from
+        `projector_matrices`.
         """
         return self._over_twists(lambda twist: self._matrices(mf, twist))
+
+    def projector_matrices(self) -> tuple[jax.Array, jax.Array | None]:
+        r"""
+        The matrices :math:`h` and :math:`\Delta` of :math:`H_\mathrm{MF}(\alpha_i)`
+        of the one-body factors as they enter the ansatz, as `mf_matrices`: of
+        shape ``(M, M)`` when all factors share their parameters, and
+        ``(nslices + 1, M, M)`` with per-slice terms, row ``i - 1`` for the factor
+        :math:`e^{-t_i H_\mathrm{MF}(\alpha_i)}`. A batch of twists adds a
+        leading axis.
+        """
+        return self._over_twists(self._projector_matrices)
 
     def energy_coefs(
         self, twist: jax.Array | None
@@ -516,12 +615,13 @@ class VAFQMC(eqx.Module):
     ) -> tuple[jax.Array, ...]:
         """The propagators of all one-body factors of one twist for the steps
         ``t``, in the order of application: one array ``(nslices + 1, dim, dim)``
-        per block. They depend on the parameters of `projector` and on the steps,
-        not on the parameters of `reference`."""
+        per block. They depend on the parameters of `projector`, of
+        `projector_slices` and on the steps, not on the parameters of
+        `reference`."""
         backend = self.backend
         # in the order of application: t_{n+1}, h_n, t_n, ..., h_1, t_1
-        proj_h, proj_delta = self._matrices(self.projector, twist)
-        if self.per_slice:
+        proj_h, proj_delta = self._projector_matrices(twist)
+        if self.projector_slices is not None:
             G = jax.vmap(backend.generator)(proj_h[::-1], _flip(proj_delta))
             expm = jax.vmap(lambda Gi, ti: expm_hermitian(Gi, ti[None])[0])
             return tuple(expm(Gb, t[::-1]) for Gb in G)
@@ -551,9 +651,10 @@ class VAFQMC(eqx.Module):
         `~quantax_extension.vafqmc.AFState.prepare` keeps the result until the
         parameters or the inputs change.
 
-        With ``per_slice``, every leaf of `Shared` depends on the parameters of at
-        most one one-body factor: ``phi_in`` on :math:`\\alpha_{n+1}` and
-        ``props[..., l, :, :]`` on :math:`\\alpha_{n-l}`.
+        Every leaf of `Shared` depends on the per-slice parameters
+        (`projector_slices`) of at most one one-body factor: ``phi_in`` on those
+        of :math:`\\alpha_{n+1}` and ``props[..., l, :, :]`` on those of
+        :math:`\\alpha_{n-l}`.
         `~quantax_extension.vafqmc.AFState.jacobian` relies on this, and on the
         two parts that `Shared` is composed of: the reference state, which
         depends on the parameters of `reference` only, and the propagators, which
@@ -580,6 +681,32 @@ class VAFQMC(eqx.Module):
 
 def _flip(a: jax.Array | None) -> jax.Array | None:
     return None if a is None else a[::-1]
+
+
+def _split_projector(projector: MFHamiltonian, per_slice_params, nfactors: int):
+    """``(projector, projector_slices, per_slice_params, layout)`` of `VAFQMC`: the
+    shared part, the per-slice part with its parameters tiled over the
+    ``nfactors`` one-body factors, the names of the per-slice terms in the order
+    of the projector, and `VAFQMC._projector_layout`."""
+    if isinstance(per_slice_params, str):
+        per_slice_params = (per_slice_params,)
+    wanted = set(per_slice_params)
+    available = tuple(dict.fromkeys(projector.names))
+    unknown = sorted(wanted.difference(available))
+    if unknown:
+        raise ValueError(
+            f"`per_slice_params` names {unknown}, which are not terms of the "
+            f"projector. Its terms are {list(available)}."
+        )
+    names = tuple(n for n in available if n in wanted)
+    mask = np.array([n in wanted for n in projector.names], dtype=bool)
+    layout = Static((projector.names, np.flatnonzero(~mask), np.flatnonzero(mask)))
+    if not names:
+        return projector, None, (), layout
+    shared, sliced = split_by_names(projector, names)
+    tiled = jnp.tile(sliced.alpha, (nfactors, 1))
+    sliced = eqx.tree_at(lambda mf: mf.alpha, sliced, tiled)
+    return shared, sliced, names, layout
 
 
 def _real_scalar(mu: ArrayLike, dtype: DTypeLike) -> jax.Array:

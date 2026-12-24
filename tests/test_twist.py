@@ -123,7 +123,14 @@ def test_undefined_twists_are_rejected():
     assert model.twist is not None and np.allclose(model.twist, [0.3, 0.3])
 
 
-@pytest.mark.parametrize("per_slice", [False, True])
+def _matrices(model, name):
+    """The one-body matrices of the reference state or of the projector."""
+    if name == "projector":
+        return model.projector_matrices()
+    return model.mf_matrices(model.reference)
+
+
+@pytest.mark.parametrize("per_slice", [False, True, "mixed"])
 @pytest.mark.parametrize("case", CASES)
 def test_twist_enters_all_one_body_matrices(case, per_slice):
     """The matrices of the Hamiltonian, of the reference state and of the
@@ -140,8 +147,8 @@ def test_twist_enters_all_one_body_matrices(case, per_slice):
     assert np.iscomplexobj(K) and np.allclose(K, K.conj().T)
     assert np.allclose(K, np.asarray(plain.hamiltonian_matrix()) * Ph, atol=1e-14)
     for name in ("reference", "projector"):
-        h, delta = model.mf_matrices(getattr(model, name))
-        h0, delta0 = plain.mf_matrices(getattr(plain, name))
+        h, delta = _matrices(model, name)
+        h0, delta0 = _matrices(plain, name)
         assert np.allclose(h, np.asarray(h0) * Ph, atol=1e-14)
         assert np.allclose(h, np.asarray(h).conj().swapaxes(-1, -2))
         if delta0 is None:
@@ -151,7 +158,7 @@ def test_twist_enters_all_one_body_matrices(case, per_slice):
             assert np.allclose(delta, np.asarray(delta0) * Pd, atol=1e-14)
             assert np.allclose(delta, -np.asarray(delta).swapaxes(-1, -2))
     # the mean-field terms are twisted: their matrices are not real
-    h = np.asarray(model.mf_matrices(model.projector)[0])
+    h = np.asarray(model.projector_matrices()[0])
     assert np.abs(np.imag(h)).max() > 1e-2
 
 
@@ -180,8 +187,8 @@ def test_twist_is_a_change_of_gauge_of_the_boundary_twist(case):
     Bh = np.block([[b, one], [one, b.conj()]])
     Bd = np.block([[one, b], [b.conj(), one]])
     for name in ("reference", "projector"):
-        h, delta = model.mf_matrices(getattr(model, name))
-        h0, delta0 = plain.mf_matrices(getattr(plain, name))
+        h, delta = _matrices(model, name)
+        h0, delta0 = _matrices(plain, name)
         h0 = np.asarray(h0)
         assert np.allclose(h0[..., :L, L:], 0)  # no spin flips in these cases
         assert np.allclose(h, G.conj().T @ (h0 * Bh) @ G, atol=1e-13)
